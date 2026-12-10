@@ -82,4 +82,15 @@ async function issue(req, res, kind, identity) {
     res.set('Cache-Control', 'no-store');
 }
 
-module.exports = { csrf, protect, read, revoke, issue };
+async function readiness() {
+    const digest = '0'.repeat(64);
+    const probe = await db.withContext({ scope: 'session', target: digest }, () => db.query(
+        `SELECT EXISTS (SELECT 1 FROM rateme_access.sessions
+              WHERE digest = $1 AND kind = 'readiness' AND identity = '{}'::jsonb
+                AND expires_at = 'infinity') AS ready`,
+        [digest]
+    ));
+    return probe.rows[0]?.ready === true;
+}
+
+module.exports = { csrf, protect, read, revoke, issue, readiness };

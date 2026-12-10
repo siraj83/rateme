@@ -151,13 +151,25 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
     `);
     await db.query(await readFile(require.resolve('../migrations/002_runtime_rls.sql'), 'utf8'));
     await db.query(await readFile(require.resolve('../migrations/003_server_sessions.sql'), 'utf8'));
+    const readinessMigration = await readFile(require.resolve('../migrations/004_session_readiness.sql'), 'utf8');
+    await db.query(readinessMigration);
     const runtimeUrl = new URL(url);
     runtimeUrl.username = 'rateme_http_test';
     runtimeUrl.password = 'isolated-http-fixture';
     process.env.DATABASE_URL = runtimeUrl.toString();
     process.env.DATABASE_SSL = 'disable';
     process.env.JWT_SECRET = 'local-test-signing-key';
-    process.env.SUPABASE_URL = 'http://127.0.0.1:1';
+    process.env.SUPABASE_URL = 'https://staging-storage.invalid';
+    process.env.SUPABASE_BUCKET = 'fixture-images';
+    const storageCalls = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (input, options) => {
+        const url = new URL(typeof input === 'string' ? input : input.url || input);
+        if (url.origin !== process.env.SUPABASE_URL) return originalFetch(input, options);
+        storageCalls.push({ path: url.pathname, method: options.method, body: options.body });
+        return Promise.resolve(Response.json(options.method === 'DELETE' ? [] : { Key: url.pathname }));
+    };
+    t.after(() => { globalThis.fetch = originalFetch; });
     process.env.SUPABASE_SERVICE_KEY = 'local-test-storage-key';
     const app = require('../server');
     const server = app.listen(0, '127.0.0.1');
@@ -175,7 +187,7 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
     async function api(path, { method = 'GET', token, body, wrongOrigin, skipCsrf, wrongCsrf } = {}) {
         const headers = { 'x-forwarded-proto': 'https', origin: wrongOrigin || origin };
         if (token) headers.cookie = token.cookie;
-        if (body) headers['content-type'] = 'application/json';
+        if (body && !(body instanceof FormData)) headers['content-type'] = 'application/json';
         const bootstrap = ['/api/admin/login','/api/login','/api/register'].includes(path);
         if (!skipCsrf && method !== 'GET' && (token || bootstrap)) {
             const csr = await fetch(base + '/api/session/csrf/' + (bootstrap ? 'guest' : token.kind), {
@@ -186,7 +198,7 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
                 if (bootstrap) headers.cookie = cookies(csr);
             }
         }
-        const response = await fetch(base + path, { method, headers, body: body && JSON.stringify(body) });
+        const response = await fetch(base + path, { method, headers, body: body instanceof FormData ? body : body && JSON.stringify(body) });
         const content = await response.text();
         const kind = path.includes('/admin/login') ? 'admin' : 'restaurant';
         return { status: response.status, json: content ? JSON.parse(content) : null,
@@ -206,6 +218,22 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
             assert.equal((await api('/health')).status, 503);
         } finally {
             await db.query('GRANT INSERT ON subscription_payment_operations TO rateme_runtime');
+        }
+        assert.equal((await api('/health')).status, 200);
+    });
+
+    await t.test('readiness requires scoped session visibility without returning session data', async () => {
+        const base = await api('/health');
+        assert.deepEqual(base.json, { success: true, status: 'ok' });
+        const appDb = require('../db');
+        assert.equal((await appDb.query('SELECT digest FROM rateme_access.sessions')).rowCount, 0);
+        await db.query("ALTER POLICY rateme_session_read ON rateme_access.sessions USING (false)");
+        try {
+            const unavailable = await api('/health');
+            assert.equal(unavailable.status, 503);
+            assert.deepEqual(unavailable.json, { success: false, status: 'unavailable' });
+        } finally {
+            await db.query("ALTER POLICY rateme_session_read ON rateme_access.sessions USING (rateme_access.ctx('scope') = 'session' AND digest = rateme_access.ctx('target'))");
         }
         assert.equal((await api('/health')).status, 200);
     });
@@ -258,6 +286,56 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
         await db.query("UPDATE rateme_access.sessions SET expires_at=now()-interval '1 second' WHERE digest=$1",[digest]);
         assert.equal((await summary(expired.session)).status,401);
         assert.equal((await summary(tenant.token)).status,200);
+    });
+
+    await t.test('image validation, WebP conversion, and cleanup ownership', async () => {
+        const sharp = require('sharp');
+        const image = sharp({ create: { width: 1500, height: 100, channels: 3, background: 'navy' } });
+        const valid = await image.clone().png().toBuffer();
+        function upload(bytes, type = 'image/png', flags = {}) {
+            const body = new FormData();
+            body.append('image', new Blob([bytes], { type }), 'fixture');
+            return api('/api/upload-image', { method: 'POST', token: tenant.token, body, ...flags });
+        }
+        assert.equal((await upload(valid, 'image/png', { token: null })).status, 401);
+        assert.equal((await upload(valid, 'image/png', { skipCsrf: true })).status, 403);
+        assert.equal((await upload(Buffer.from('corrupted'))).status, 422);
+        assert.equal((await upload(valid, 'image/gif')).status, 415);
+        assert.equal((await upload(await image.clone().gif().toBuffer())).status, 415);
+        assert.equal((await upload(Buffer.alloc(5 * 1024 * 1024 + 1))).status, 413);
+        assert.equal(storageCalls.length, 0);
+        const uploaded = await upload(valid);
+        assert.equal(uploaded.status, 200);
+        const ownUrl = uploaded.json.url;
+        const ownPath = new URL(ownUrl).pathname.split('/fixture-images/')[1];
+        assert.match(ownPath, new RegExp('^' + tenant.restaurant + '/products/'));
+        const payload = storageCalls[0].body;
+        const bytes = payload instanceof FormData
+            ? Buffer.from(await [...payload.values()].find(value => value instanceof Blob).arrayBuffer())
+            : Buffer.from(payload);
+        const metadata = await sharp(bytes).metadata();
+        assert.equal(metadata.format, 'webp');
+        assert.equal(metadata.width, 1200);
+
+        const foreignUrl = `https://staging-storage.invalid/storage/v1/object/public/fixture-images/${other.restaurant}/products/other.webp`;
+        const create = await api('/api/products', {
+            method: 'POST', token: tenant.token, body: { name: 'Image fixture', image_url: foreignUrl }
+        });
+        assert.equal(create.status, 200);
+        const path = '/api/products/' + create.json.product.id;
+        const replaced = await api(path, {
+            method: 'PUT', token: tenant.token, body: { name: 'Image fixture', image_url: ownUrl }
+        });
+        assert.equal(replaced.status, 200);
+        assert.equal(storageCalls.filter(call => call.method === 'DELETE').length, 0);
+        const nextPath = `${tenant.restaurant}/products/replacement.webp`;
+        const nextUrl = 'https://staging-storage.invalid/storage/v1/object/public/fixture-images/' + nextPath;
+        assert.equal((await api(path, {
+            method: 'PUT', token: tenant.token, body: { name: 'Image fixture', image_url: nextUrl }
+        })).status, 200);
+        assert.equal((await api(path, { method: 'DELETE', token: tenant.token })).status, 200);
+        const removals = storageCalls.filter(call => call.method === 'DELETE');
+        assert.deepEqual(removals.map(call => JSON.parse(call.body).prefixes), [[ownPath], [nextPath]]);
     });
 
     await t.test('runtime role cannot enumerate credentials, bypass tenant scope or alter the payment ledger', async () => {

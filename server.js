@@ -69,9 +69,10 @@ app.get('/health', async (req, res) => {
                 AND row_security_active('rateme_access.sessions')
                 AND has_table_privilege('rateme_access.sessions','SELECT')
                 AND has_table_privilege('rateme_access.sessions','INSERT')
-                AND has_table_privilege('rateme_access.sessions','DELETE')
-                AND (SELECT count(*) = 0 FROM rateme_access.sessions) AS ready`));
-        if (result.rows[0]?.ready !== true) throw new Error('Database authorization unavailable');
+                AND has_table_privilege('rateme_access.sessions','DELETE') AS ready`));
+        if (result.rows[0]?.ready !== true || !(await sessions.readiness())) {
+            throw new Error('Database authorization unavailable');
+        }
 
         res.status(200).json({
             success: true,
@@ -556,7 +557,7 @@ async function deleteImageFromStorage(imageUrl, restaurantId) {
         const url = new URL(imageUrl);
         const storage = new URL(process.env.SUPABASE_URL);
         const prefix = `/storage/v1/object/public/${bucket}/${restaurantId}/products/`;
-        if (!bucket || url.origin !== storage.origin || !url.pathname.startsWith(prefix)) return;
+        if (!bucket || storage.protocol !== 'https:' || url.origin !== storage.origin || !url.pathname.startsWith(prefix)) return;
         const name = url.pathname.slice(prefix.length);
         if (!/^[a-z0-9-]+\.webp$/i.test(name)) return;
         const { error } = await supabase.storage.from(bucket).remove([`${restaurantId}/products/${name}`]);
@@ -769,7 +770,7 @@ app.delete('/api/products/:id', authenticate, requireActiveSubscription, async (
             `
             DELETE FROM products
             WHERE id = $1 AND restaurant_id = $2
-            RETURNING *
+            RETURNING image_url
             `,
             [
                 req.params.id,
@@ -784,6 +785,7 @@ app.delete('/api/products/:id', authenticate, requireActiveSubscription, async (
             });
         }
 
+        await deleteImageFromStorage(result.rows[0].image_url, req.user.restaurant_id);
         res.json({
             success: true
         });
@@ -1297,7 +1299,6 @@ app.get('/api/dashboard/branch-stats', authenticate, async (req, res) => {
 app.post('/api/upload-image', authenticate, requireActiveSubscription, handleImageUpload, async (req, res) => {
     try {
         const sharp = require('sharp');
-        console.log('Upload request received');
 
         if (!req.file) {
             return res.status(400).json({
@@ -1416,6 +1417,10 @@ app.post('/api/upload-image', authenticate, requireActiveSubscription, handleIma
 
 
 
+        const storageUrl = new URL(process.env.SUPABASE_URL);
+        if (storageUrl.protocol !== 'https:') {
+            return res.status(503).json({ success: false, message: 'تخزين الصور غير متاح.' });
+        }
         const { error } = await supabase.storage
             .from(process.env.SUPABASE_BUCKET)
             .upload(fileName, compressedImage, {
