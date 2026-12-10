@@ -57,9 +57,9 @@ async function getRestaurants() {
     COALESCE(p.display_name, p.name) AS plan_name,
     p.price,
 
-    COUNT(DISTINCT pr.id) AS products_count,
-    COUNT(DISTINCT b.id) AS branches_count,
-    COUNT(DISTINCT rv.id) AS reviews_count
+    COALESCE(pr.count, 0) AS products_count,
+    COALESCE(b.count, 0) AS branches_count,
+    COALESCE(rv.count, 0) AS reviews_count
 
   FROM restaurants r
 
@@ -72,20 +72,19 @@ async function getRestaurants() {
   LEFT JOIN plans p
     ON p.id = s.plan_id
 
-  LEFT JOIN products pr
-    ON pr.restaurant_id = r.id
+  LEFT JOIN (
+    SELECT restaurant_id, COUNT(*) AS count FROM products GROUP BY restaurant_id
+  ) pr ON pr.restaurant_id = r.id
 
-  LEFT JOIN branches b
-    ON b.restaurant_id = r.id
+  LEFT JOIN (
+    SELECT restaurant_id, COUNT(*) AS count FROM branches GROUP BY restaurant_id
+  ) b ON b.restaurant_id = r.id
 
-  LEFT JOIN reviews rv
-    ON rv.product_id = pr.id
-
-  GROUP BY
-    r.id,
-    u.phone,
-    s.id,
-    p.id
+  LEFT JOIN (
+    SELECT p.restaurant_id, COUNT(*) AS count
+    FROM reviews v JOIN products p ON p.id = v.product_id
+    GROUP BY p.restaurant_id
+  ) rv ON rv.restaurant_id = r.id
 
   ORDER BY r.created_at DESC
 `);

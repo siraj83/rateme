@@ -1,5 +1,6 @@
 require('dotenv').config();
 
+const { AsyncLocalStorage } = require('node:async_hooks');
 const { Pool } = require('pg');
 
 const pool = new Pool({
@@ -9,5 +10,51 @@ const pool = new Pool({
     ...(process.env.DATABASE_CA_CERT ? { ca: process.env.DATABASE_CA_CERT } : {})
   }
 });
+const scope = new AsyncLocalStorage();
+const keys = ['scope', 'tenant', 'actor', 'phone', 'username', 'slug', 'product', 'branch', 'request', 'payment', 'target'];
 
-module.exports = pool;
+function withContext(context, callback) {
+  return scope.run(context, callback);
+}
+
+async function begin(client, context) {
+  await client.query('BEGIN');
+  await client.query('SET LOCAL search_path = pg_catalog, public, pg_temp');
+  await client.query(
+    'SELECT pg_catalog.set_config(setting, value, true) FROM unnest($1::text[], $2::text[]) AS config(setting, value)',
+    [keys.map(key => 'rateme.' + key), keys.map(key => {
+      const value = String(context?.[key] ?? '');
+      return ['tenant', 'actor', 'product', 'branch', 'request', 'target'].includes(key) ? value.toLowerCase() : value;
+    })]
+  );
+}
+
+async function query(...args) {
+  const context = scope.getStore();
+  const client = await pool.connect();
+  let discard = false;
+  try {
+    await begin(client, context);
+    const result = await client.query(...args);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    try { await client.query('ROLLBACK'); } catch { discard = true; }
+    throw error;
+  } finally {
+    client.release(discard);
+  }
+}
+
+async function connect() {
+  const context = scope.getStore();
+  const client = await pool.connect();
+  return {
+    query(sql, ...args) {
+      return sql === 'BEGIN' ? begin(client, context) : client.query(sql, ...args);
+    },
+    release: () => client.release()
+  };
+}
+
+module.exports = { query, connect, withContext, end: () => pool.end() };

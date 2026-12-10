@@ -87,9 +87,10 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
     });
 
     await t.test('migration provisions missing columns and rejects a wrong same-name index', async () => {
-        await db.query('CREATE DATABASE rateme_test_missing');
+        const database = 'rateme_missing_' + randomUUID().replaceAll('-', '');
+        await db.query(`CREATE DATABASE ${database}`);
         const legacyUrl = new URL(url);
-        legacyUrl.pathname = '/rateme_test_missing';
+        legacyUrl.pathname = '/' + database;
         const legacy = new Pool({ connectionString: legacyUrl.toString() });
         try {
             await legacy.query(schema);
@@ -116,10 +117,23 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
             assert.equal((await legacy.query('SELECT trial_ends_at FROM subscriptions')).rowCount, 0);
         } finally {
             await legacy.end();
+            await db.query(`DROP DATABASE ${database}`);
         }
     });
 
-    process.env.DATABASE_URL = connectionString;
+    assert.equal(url.search, '', 'Fixture DSN must not override the loopback connection');
+    await db.query(`
+        DO $$ BEGIN CREATE ROLE rateme_runtime NOLOGIN NOBYPASSRLS;
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        DO $$ BEGIN CREATE ROLE rateme_http_test LOGIN PASSWORD 'isolated-http-fixture' NOBYPASSRLS;
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        GRANT rateme_runtime TO rateme_http_test;
+    `);
+    await db.query(await readFile(require.resolve('../migrations/002_runtime_rls.sql'), 'utf8'));
+    const runtimeUrl = new URL(url);
+    runtimeUrl.username = 'rateme_http_test';
+    runtimeUrl.password = 'isolated-http-fixture';
+    process.env.DATABASE_URL = runtimeUrl.toString();
     process.env.DATABASE_SSL = 'disable';
     process.env.JWT_SECRET = 'local-test-signing-key';
     process.env.SUPABASE_URL = 'http://127.0.0.1:1';
@@ -129,8 +143,8 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
     t.after(() => require('../db').end());
     t.after(() => new Promise(resolve => server.close(resolve)));
     await once(server, 'listening');
-    const jwt = require('jsonwebtoken');
-    const admin = jwt.sign({ admin_id: randomUUID() }, process.env.JWT_SECRET);
+    const hash = await require('bcryptjs').hash('fixture-admin-password', 4);
+    await db.query("INSERT INTO platform_admins (username,password_hash) VALUES ('fixture-admin',$1)", [hash]);
     const base = `http://127.0.0.1:${server.address().port}`;
     async function api(path, { method = 'GET', token, body } = {}) {
         const headers = {};
@@ -139,6 +153,22 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
         const response = await fetch(base + path, { method, headers, body: body && JSON.stringify(body) });
         return { status: response.status, json: await response.json() };
     }
+    const login = await api('/api/admin/login', {
+        method: 'POST', body: { username: 'fixture-admin', password: 'fixture-admin-password' }
+    });
+    assert.equal(login.status, 200);
+    const admin = login.json.token;
+    await t.test('readiness fails when a required runtime grant is removed', async () => {
+        assert.equal((await api('/health')).status, 200);
+        await db.query('REVOKE INSERT ON subscription_payment_operations FROM rateme_runtime');
+        try {
+            assert.equal((await api('/health')).status, 503);
+        } finally {
+            await db.query('GRANT INSERT ON subscription_payment_operations TO rateme_runtime');
+        }
+        assert.equal((await api('/health')).status, 200);
+    });
+
     async function register(phone) {
         const result = await api('/api/register', {
             method: 'POST', body: { restaurant_name: 'Fixture', phone, password: 'fixture-sign-in-password' }
@@ -165,6 +195,22 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
     const { rows: [otherBranch] } = await db.query('SELECT id FROM branches WHERE restaurant_id = $1', [other.restaurant]);
     const { rows: [branch] } = await db.query('SELECT id FROM branches WHERE restaurant_id = $1', [tenant.restaurant]);
     const { rows: [product] } = await db.query("INSERT INTO products (restaurant_id, name) VALUES ($1, 'Fixture product') RETURNING id", [tenant.restaurant]);
+    await t.test('runtime role cannot enumerate credentials, bypass tenant scope or alter the payment ledger', async () => {
+        const appDb = require('../db');
+        assert.equal((await appDb.query('SELECT id FROM restaurants')).rowCount, 0);
+        assert.equal((await appDb.query('SELECT * FROM rateme_access.admin_credentials()')).rowCount, 0);
+        await assert.rejects(appDb.query('SELECT password_hash FROM users'), { code: '42501' });
+        const tenantContext = { scope: 'tenant', tenant: other.restaurant };
+        await appDb.withContext(tenantContext, async () => {
+            assert.equal((await appDb.query('SELECT id FROM products WHERE id=$1',[product.id])).rowCount, 0);
+            assert.equal((await appDb.query('SELECT id FROM subscriptions WHERE id=$1',[subscription.id])).rowCount, 0);
+            assert.equal((await appDb.query('SELECT id FROM restaurants')).rowCount, 1);
+            assert.equal((await appDb.query('SELECT payment_reference FROM subscription_payment_operations')).rowCount, 0);
+            await assert.rejects(appDb.query("DELETE FROM subscription_payment_operations WHERE true"), { code: '42501' });
+        });
+        assert.equal((await appDb.query('SELECT id FROM restaurants')).rowCount, 0);
+    });
+
     await t.test('pending and legacy active subscriptions have separate display and eligibility', async () => {
         await db.query("UPDATE subscriptions SET status = 'pending' WHERE id = $1", [subscription.id]);
         const pending = await summary(tenant.token);

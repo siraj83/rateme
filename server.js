@@ -57,7 +57,9 @@ app.get('/review', (req, res) => {
 
 app.get('/health', async (req, res) => {
     try {
-        await db.query('SELECT 1');
+        const result = await db.withContext({ scope: 'readiness' },
+            () => db.query('SELECT rateme_access.ready() AS ready'));
+        if (result.rows[0]?.ready !== true) throw new Error('Database authorization unavailable');
 
         res.status(200).json({
             success: true,
@@ -248,8 +250,7 @@ function authenticate(req, res, next) {
             return res.status(403).json({ success: false, message: 'Not a restaurant account' });
         }
         req.user = decoded;
-
-        next();
+        db.withContext({ scope: 'tenant', tenant: decoded.restaurant_id }, next);
 
     } catch (error) {
         return res.status(401).json({
@@ -282,7 +283,23 @@ function authenticateAdmin(req, res, next) {
         }
 
         req.admin = decoded;
-        next();
+        const path = req.route.path;
+        const context = { scope: 'admin_read', actor: decoded.admin_id };
+        if (req.method === 'PUT' && path === '/api/admin/subscriptions/:id') {
+            if (!isUuid(req.params.id)) return res.status(400).json({ success: false });
+            context.scope = 'payment';
+            context.target = req.params.id;
+            context.payment = typeof req.body?.payment_reference === 'string' ? req.body.payment_reference.trim() : '';
+        } else if (path.endsWith('/activity')) {
+            context.scope = 'activity';
+            context.tenant = isUuid(req.params.id) ? req.params.id : '';
+        } else if (req.method === 'PUT' && path === '/api/admin/plans/:id') {
+            context.scope = 'plan_write';
+            context.target = isUuid(req.params.id) ? req.params.id : '';
+        } else if (req.method === 'PUT' && path === '/api/admin/platform-settings') {
+            context.scope = 'settings_write';
+        }
+        db.withContext(context, next);
 
     } catch (error) {
         return res.status(401).json({
@@ -292,7 +309,7 @@ function authenticateAdmin(req, res, next) {
     }
 }
 
-app.get('/api/platform-branding', async (req, res) => {
+app.get('/api/platform-branding', (_req, _res, next) => db.withContext({ scope: 'branding' }, next), async (req, res) => {
     try {
         const settings =
             await platformSettingsService.getSettings();
@@ -333,14 +350,8 @@ app.post('/api/admin/login', adminLoginLimiter, async (req, res) => {
     try {
         const { username, password } = req.body;
 
-        const result = await db.query(
-            `
-            SELECT *
-            FROM platform_admins
-            WHERE username = $1
-            `,
-            [username]
-        );
+        const result = await db.withContext({ scope: 'admin_login', username },
+            () => db.query('SELECT * FROM rateme_access.admin_credentials()'));
 
         if (result.rows.length === 0) {
             return res.status(401).json({
@@ -478,20 +489,8 @@ app.post('/api/login', restaurantLoginLimiter, async (req, res) => {
     try {
         const { phone, password } = req.body;
 
-        const result = await db.query(
-            `
-            SELECT
-                u.*,
-                r.name AS restaurant_name,
-                r.slug,
-                r.logo_url
-            FROM users u
-            JOIN restaurants r
-                ON r.id = u.restaurant_id
-            WHERE u.phone = $1
-            `,
-            [phone]
-        );
+        const result = await db.withContext({ scope: 'restaurant_login', phone },
+            () => db.query('SELECT * FROM rateme_access.restaurant_credentials()'));
 
         if (result.rows.length === 0) {
             return res.status(401).json({
@@ -501,10 +500,6 @@ app.post('/api/login', restaurantLoginLimiter, async (req, res) => {
         }
 
         const user = result.rows[0];
-
-        const subscription = await subscriptionService.getLatestSubscription(
-            user.restaurant_id
-        );
 
         // Bcrypt-only password verification
         const passwordValid =
@@ -521,6 +516,9 @@ app.post('/api/login', restaurantLoginLimiter, async (req, res) => {
                 message: 'Invalid password'
             });
         }
+
+        const subscription = await db.withContext({ scope: 'tenant', tenant: user.restaurant_id },
+            () => subscriptionService.getLatestSubscription(user.restaurant_id));
 
         const token = jwt.sign(
             {
@@ -968,7 +966,12 @@ function requireReviewBrowser(req, res, next) {
 
 app.post('/api/products/:id/reviews', requireReviewBrowser, reviewLimiter, async (req, res) => {
     try {
-        const outcome = await submitReview(db, req.params.id, req.body);
+        const outcome = await db.withContext({
+            scope: 'review',
+            product: isUuid(req.params.id) ? req.params.id : '',
+            branch: isUuid(req.body?.branch_id) ? req.body.branch_id : '',
+            request: isUuid(req.body?.idempotency_key) ? req.body.idempotency_key : ''
+        }, () => submitReview(db, req.params.id, req.body));
         if (outcome === 'created' || outcome === 'replayed') {
             return res.json({ success: true });
         }
@@ -988,7 +991,8 @@ app.post('/api/products/:id/reviews', requireReviewBrowser, reviewLimiter, async
     }
 });
 // averge review
-app.get('/api/products/:id/rating-summary', async (req, res) => {
+app.get('/api/products/:id/rating-summary',
+    (req, _res, next) => db.withContext({ scope: 'rating', product: isUuid(req.params.id) ? req.params.id : '' }, next), async (req, res) => {
     try {
         const result = await db.query(
             `
@@ -1018,7 +1022,8 @@ app.get('/api/products/:id/rating-summary', async (req, res) => {
 });
 
 // public restaurant
-app.get('/api/public/restaurant/:slug', async (req, res) => {
+app.get('/api/public/restaurant/:slug',
+    (req, _res, next) => db.withContext({ scope: 'public_slug', slug: req.params.slug }, next), async (req, res) => {
     try {
         const restaurantResult = await db.query(
             `
@@ -1492,7 +1497,11 @@ app.post('/api/upload-image', authenticate, requireActiveSubscription, handleIma
 });
 
 // Register
-app.post('/api/register', registerLimiter, async (req, res) => {
+app.post('/api/register', registerLimiter, (req, _res, next) => {
+    req.registrationId = randomUUID();
+    db.withContext({ scope: 'register', tenant: req.registrationId,
+        phone: typeof req.body?.phone === 'string' ? req.body.phone : '' }, next);
+}, async (req, res) => {
     const client = await db.connect();
 
     try {
@@ -1558,15 +1567,17 @@ app.post('/api/register', registerLimiter, async (req, res) => {
             `
                 INSERT INTO restaurants
                 (
+                    id,
                     name,
                     slug,
                     phone
                 )
                 VALUES
-                ($1,$2,$3)
+                ($1,$2,$3,$4)
                 RETURNING *
                 `,
             [
+                req.registrationId,
                 restaurant_name,
                 slug,
                 phone
@@ -1618,7 +1629,7 @@ app.post('/api/register', registerLimiter, async (req, res) => {
             )
             VALUES
             ($1,$2,$3,$4,$5)
-            RETURNING *
+            RETURNING id, phone, email
             `,
             [
                 restaurant.id,

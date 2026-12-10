@@ -13,19 +13,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     document.getElementById('welcomeMsg').innerText =
         'مرحبًا بك في لوحة مسؤول المنصة 👋';
 
-    await loadAdminDashboard();
-    await loadAdminRestaurants();
-    await loadAdminPlans();
-
-
     document.getElementById('refreshAdminBtn')?.addEventListener('click', async () => {
         await loadAdminDashboard();
         await loadAdminRestaurants();
         await loadAdminPlans();
         showToast('تم تحديث البيانات', 'success');
     });
-
-    await loadPlatformSettings();
 
     document
         .getElementById('platformSettingsForm')
@@ -41,6 +34,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     document.getElementById('subscriptionForm')?.addEventListener('submit', saveSubscriptionChanges);
     document.getElementById('closePlanModal')?.addEventListener('click', closePlanModal);
     document.getElementById('planForm')?.addEventListener('submit', savePlanChanges);
+    await Promise.all([loadAdminDashboard(), loadAdminRestaurants(), loadAdminPlans(), loadPlatformSettings()]);
 });
 
 window.openPlanEditor = function (planId) {

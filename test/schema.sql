@@ -2,7 +2,10 @@
 CREATE TABLE platform_settings (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     created_at timestamp DEFAULT now(),
-    trial_days integer DEFAULT 7
+    trial_days integer DEFAULT 7,
+    platform_name text, platform_name_ar text, logo_url text, website text, email text, phone text,
+    whatsapp text, address text, currency text, currency_code text, invoice_prefix text,
+    invoice_footer text, updated_at timestamp DEFAULT now()
 );
 CREATE TABLE plans (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -19,7 +22,7 @@ CREATE TABLE restaurants (
     name text NOT NULL,
     slug text UNIQUE,
     phone varchar(20),
-    logo_url text
+    logo_url text, description text, address text, google_maps_url text
 );
 CREATE TABLE users (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -58,13 +61,14 @@ CREATE TABLE branches (
     is_main boolean NOT NULL DEFAULT false,
     is_active boolean DEFAULT true,
     created_at timestamp DEFAULT now(),
+    address text, google_maps_url text, updated_at timestamptz DEFAULT now(),
     UNIQUE (restaurant_id, slug)
 );
 CREATE TABLE products (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     restaurant_id uuid REFERENCES restaurants,
     name text NOT NULL,
-    is_visible boolean DEFAULT true
+    is_visible boolean DEFAULT true, price numeric, image_url text
 );
 CREATE TABLE reviews (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -85,3 +89,16 @@ CREATE UNIQUE INDEX reviews_idempotency_key_unique
     ON reviews (idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX reviews_device_cooldown_idx ON reviews (device_token, product_id, branch_id, created_at DESC)
     WHERE device_token IS NOT NULL;
+
+CREATE TABLE platform_admins (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    username text NOT NULL UNIQUE,
+    password_hash text NOT NULL
+);
+CREATE TABLE plan_features (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    plan_id uuid REFERENCES plans,
+    feature_key text,
+    feature_value text,
+    UNIQUE (plan_id, feature_key)
+);
