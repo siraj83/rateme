@@ -178,6 +178,7 @@
             active: 'نشط',
             trial: 'تجريبي',
             paused: 'موقوف مؤقتًا',
+            suspended: 'معلّق',
             expired: 'منتهي',
             cancelled: 'ملغي',
             pending: 'قيد التفعيل'

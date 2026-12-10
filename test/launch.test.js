@@ -1,74 +1,226 @@
 const assert = require('node:assert/strict');
-const { randomUUID } = require('node:crypto');
+const { randomUUID, webcrypto } = require('node:crypto');
 const { readFile } = require('node:fs/promises');
+const { once } = require('node:events');
 const { test } = require('node:test');
+const { runInNewContext } = require('node:vm');
 const { submitReview } = require('../services/reviewService');
 
 test('invalid review input is rejected before querying the database', async () => {
     assert.equal(await submitReview({}, randomUUID(), { taste_rating: 6 }), 'invalid');
 });
 
-const connectionString = process.env.TEST_DATABASE_URL;
+test('review form ignores a double submit and reuses the request ID after a failed send', async () => {
+    let submit;
+    let finish;
+    const posted = [];
+    const button = { disabled: false };
+    const storage = () => {
+        const map = new Map();
+        return { getItem: key => map.get(key), setItem: (key, value) => map.set(key, value) };
+    };
+    const form = {
+        addEventListener: (_, listener) => { submit = listener; },
+        querySelector: () => button
+    };
+    runInNewContext(await readFile(require.resolve('../assets/js/review.js'), 'utf8'), {
+        window: { location: { search: '' }, addEventListener() {} },
+        document: {
+            getElementById: id => ({
+                reviewForm: form,
+                closeReview: { addEventListener() {} },
+                reviewerName: { value: 'Fixture' },
+                branchSelect: { value: 'branch' }
+            })[id] || { value: '5' }
+        },
+        crypto: webcrypto, URLSearchParams, TextEncoder, localStorage: storage(), sessionStorage: storage(),
+        Locale: { REVIEWS: { SEND_ERROR: 'Try again' } }, showToast() {}, console,
+        fetch: (_url, request) => {
+            posted.push(JSON.parse(request.body));
+            return new Promise(resolve => {
+                finish = () => resolve({ json: async () => ({ success: false }) });
+            });
+        }
+    });
+    const event = { preventDefault() {} };
+    async function waitForPost(count) {
+        for (let attempts = 0; attempts < 100 && posted.length < count; attempts++) {
+            await new Promise(resolve => setTimeout(resolve, 5));
+        }
+        assert.equal(posted.length, count);
+    }
+    const first = submit(event);
+    assert.equal(button.disabled, true);
+    await submit(event);
+    await waitForPost(1);
+    finish();
+    await first;
+    assert.equal(button.disabled, false);
+    const retry = submit(event);
+    await waitForPost(2);
+    assert.equal(posted[0].idempotency_key, posted[1].idempotency_key);
+    finish();
+    await retry;
+});
 
-test('launch rules on PostgreSQL', { skip: !connectionString }, async t => {
+const connectionString = process.env.TEST_DATABASE_URL;
+test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionString }, async t => {
     const url = new URL(connectionString);
     assert.ok(['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) && url.pathname === '/rateme_test');
     const { Pool } = require('pg');
-    const { updateSubscription } = require('../services/adminService');
-    const { createTrial } = require('../services/subscriptionService');
     const db = new Pool({ connectionString, max: 24 });
     t.after(() => db.end());
-    await db.query(await readFile(require.resolve('./schema.sql'), 'utf8'));
-    await db.query(await readFile(require.resolve('../migrations/001_launch_readiness.sql'), 'utf8'));
+    const schema = await readFile(require.resolve('./schema.sql'), 'utf8');
+    const migration = await readFile(require.resolve('../migrations/001_launch_readiness.sql'), 'utf8');
+    await db.query(schema);
 
-    const restaurant = randomUUID();
-    const branch = randomUUID();
-    const product = randomUUID();
-    const plan = randomUUID();
-    await db.query('INSERT INTO plans (id) VALUES ($1)', [plan]);
-    await db.query('INSERT INTO branches (id, restaurant_id) VALUES ($1, $2)', [branch, restaurant]);
-    await db.query('INSERT INTO products (id, restaurant_id) VALUES ($1, $2)', [product, restaurant]);
-
-    await t.test('trial defaults to 14 days and uses the configured duration', async () => {
-        await createTrial(db, restaurant, plan);
-        await db.query('INSERT INTO platform_settings (trial_days) VALUES (21)');
-        await createTrial(db, randomUUID(), plan);
-        const { rows } = await db.query(
-            'SELECT EXTRACT(DAY FROM ends_at - starts_at)::int AS days FROM subscriptions ORDER BY days'
-        );
-        assert.deepEqual(rows.map(row => row.days), [14, 21]);
+    await t.test('migration preserves existing UUIDs and remains safe to run again', async () => {
+        const oldKey = randomUUID();
+        const oldBrowser = randomUUID();
+        await db.query('INSERT INTO reviews (rating, idempotency_key, device_token) VALUES (5, $1, $2)', [oldKey, oldBrowser]);
+        await db.query(migration);
+        await db.query(migration);
+        const { rows: [review] } = await db.query('SELECT device_token, review_day FROM reviews WHERE idempotency_key = $1', [oldKey]);
+        assert.deepEqual(review, { device_token: oldBrowser, review_day: null });
+        const { rows: [version] } = await db.query('SELECT COUNT(*)::int AS count FROM rateme_schema_migrations');
+        assert.equal(version.count, 1);
     });
 
-    await t.test('renewal extends the current end once, including concurrent retries', async () => {
-        const { rows: [subscription] } = await db.query('SELECT id FROM subscriptions WHERE restaurant_id = $1', [restaurant]);
-        const payment = { action: 'confirm', payment_reference: 'test-payment', plan_id: plan };
-        await Promise.all(Array.from({ length: 20 }, () => updateSubscription(subscription.id, payment, null, db)));
-        const expected = await db.query("SELECT ends_at + INTERVAL '1 year' AS end_date FROM subscriptions WHERE id = $1", [subscription.id]);
-        const renewal = { action: 'renew', payment_reference: 'test-renewal', plan_id: plan };
-        const retries = await Promise.all(Array.from({ length: 20 }, () => updateSubscription(subscription.id, renewal, null, db)));
-        assert.ok(retries.every(row => +row.ends_at === +expected.rows[0].end_date));
-        const { rows: [count] } = await db.query('SELECT count(*)::int AS count FROM subscription_payment_operations');
-        assert.equal(count.count, 2);
-        await assert.rejects(updateSubscription(subscription.id, { ...renewal, action: 'confirm' }, null, db), { status: 409 });
-        await db.query("UPDATE subscriptions SET status = 'expired', ends_at = LOCALTIMESTAMP - INTERVAL '1 day' WHERE id = $1", [subscription.id]);
+    await t.test('migration provisions missing columns and rejects a wrong same-name index', async () => {
+        await db.query('CREATE DATABASE rateme_test_missing');
+        const legacyUrl = new URL(url);
+        legacyUrl.pathname = '/rateme_test_missing';
+        const legacy = new Pool({ connectionString: legacyUrl.toString() });
+        try {
+            await legacy.query(schema);
+            await legacy.query(`
+                DROP INDEX reviews_idempotency_key_unique;
+                ALTER TABLE reviews DROP COLUMN idempotency_key;
+                ALTER TABLE reviews DROP COLUMN device_token;
+                ALTER TABLE platform_settings DROP COLUMN trial_days;
+                ALTER TABLE subscriptions DROP COLUMN trial_ends_at;
+                CREATE INDEX reviews_idempotency_key_unique ON reviews (rating)
+            `);
+            const client = await legacy.connect();
+            try {
+                await assert.rejects(client.query(migration), /Incompatible review uniqueness index/);
+                await client.query('ROLLBACK');
+            } finally {
+                client.release();
+            }
+            assert.equal((await legacy.query("SELECT to_regclass('public.rateme_schema_migrations') AS marker")).rows[0].marker, null);
+            await legacy.query('DROP INDEX reviews_idempotency_key_unique');
+            await legacy.query(migration);
+            await legacy.query(migration);
+            assert.equal((await legacy.query('INSERT INTO platform_settings DEFAULT VALUES RETURNING trial_days')).rows[0].trial_days, 14);
+            assert.equal((await legacy.query('SELECT trial_ends_at FROM subscriptions')).rowCount, 0);
+        } finally {
+            await legacy.end();
+        }
     });
 
-    await t.test('expired restaurant accepts reviews, with one per browser and Tripoli day', async () => {
+    process.env.DATABASE_URL = connectionString;
+    process.env.DATABASE_SSL = 'disable';
+    process.env.JWT_SECRET = 'local-test-signing-key';
+    process.env.SUPABASE_URL = 'http://127.0.0.1:1';
+    process.env.SUPABASE_SERVICE_KEY = 'local-test-storage-key';
+    const app = require('../server');
+    const server = app.listen(0, '127.0.0.1');
+    t.after(() => require('../db').end());
+    t.after(() => new Promise(resolve => server.close(resolve)));
+    await once(server, 'listening');
+    const jwt = require('jsonwebtoken');
+    const admin = jwt.sign({ admin_id: randomUUID() }, process.env.JWT_SECRET);
+    const base = `http://127.0.0.1:${server.address().port}`;
+    async function api(path, { method = 'GET', token, body } = {}) {
+        const headers = {};
+        if (token) headers.authorization = `Bearer ${token}`;
+        if (body) headers['content-type'] = 'application/json';
+        const response = await fetch(base + path, { method, headers, body: body && JSON.stringify(body) });
+        return { status: response.status, json: await response.json() };
+    }
+    async function register(phone) {
+        const result = await api('/api/register', {
+            method: 'POST', body: { restaurant_name: 'Fixture', phone, password: 'fixture-sign-in-password' }
+        });
+        assert.equal(result.status, 200, JSON.stringify(result.json));
+        return { token: result.json.token, restaurant: result.json.user.restaurant_id };
+    }
+    function summary(token) { return api('/api/subscription', { token }); }
+    function update(id, body, token = admin) {
+        return api(`/api/admin/subscriptions/${id}`, { method: 'PUT', token, body });
+    }
+
+    const { rows: [plan] } = await db.query("INSERT INTO plans (name) VALUES ('basic') RETURNING id");
+    const tenant = await register('0910000001');
+    const trial = (await summary(tenant.token)).json.subscription;
+    assert.equal(trial.status, 'trial');
+    assert.equal((Date.parse(trial.ends_at) - Date.parse(trial.starts_at)) / 86400000, 14);
+    await db.query('INSERT INTO platform_settings (trial_days) VALUES (21)');
+    const other = await register('0910000002');
+    const otherTrial = (await summary(other.token)).json.subscription;
+    assert.equal((Date.parse(otherTrial.ends_at) - Date.parse(otherTrial.starts_at)) / 86400000, 21);
+
+    const { rows: [subscription] } = await db.query('SELECT id FROM subscriptions WHERE restaurant_id = $1', [tenant.restaurant]);
+    const { rows: [otherBranch] } = await db.query('SELECT id FROM branches WHERE restaurant_id = $1', [other.restaurant]);
+    const { rows: [branch] } = await db.query('SELECT id FROM branches WHERE restaurant_id = $1', [tenant.restaurant]);
+    const { rows: [product] } = await db.query("INSERT INTO products (restaurant_id, name) VALUES ($1, 'Fixture product') RETURNING id", [tenant.restaurant]);
+    await t.test('pending and legacy active subscriptions have separate display and eligibility', async () => {
+        await db.query("UPDATE subscriptions SET status = 'pending' WHERE id = $1", [subscription.id]);
+        const pending = await summary(tenant.token);
+        assert.equal(pending.status, 200);
+        assert.equal(pending.json.subscription.status, 'pending');
+        assert.equal((await api(`/api/products/${product.id}`, { method: 'DELETE', token: tenant.token })).status, 403);
+        assert.equal((await update(subscription.id, { status: 'active' })).status, 409);
+        assert.equal((await update(subscription.id, { status: 'suspended', payment_status: 'refunded' })).status, 409);
+        await db.query("UPDATE subscriptions SET status = 'active', payment_status = NULL WHERE id = $1", [subscription.id]);
+        assert.equal((await update(subscription.id, { status: 'active', payment_status: 'pending' })).status, 200);
+        assert.equal((await update(subscription.id, { status: 'active', ends_at: '2099-01-01' })).status, 409);
+        assert.equal((await api(`/api/products/${product.id}`, { method: 'DELETE', token: other.token })).status, 404);
+        assert.equal((await summary(admin)).status, 403);
+        assert.equal((await update(subscription.id, { status: 'suspended' }, other.token)).status, 403);
+    });
+
+    await t.test('administrator confirms and renews once under concurrent HTTP retries', async () => {
+        const payment = { action: 'confirm', payment_reference: 'test-payment', plan_id: plan.id };
+        const confirms = await Promise.all(Array.from({ length: 20 }, () => update(subscription.id, payment)));
+        assert.ok(confirms.every(result => result.status === 200), JSON.stringify(confirms[0]));
+        const { rows: [expected] } = await db.query("SELECT ends_at + INTERVAL '1 year' AS end_date FROM subscriptions WHERE id = $1", [subscription.id]);
+        const renewal = { action: 'renew', payment_reference: 'test-renewal', plan_id: plan.id };
+        const retries = await Promise.all(Array.from({ length: 20 }, () => update(subscription.id, renewal)));
+        assert.ok(retries.every(result => result.status === 200 && Date.parse(result.json.subscription.ends_at) === +expected.end_date), JSON.stringify(retries[0]));
+        assert.equal((await db.query('SELECT * FROM subscription_payment_operations')).rowCount, 2);
+        assert.equal((await update(subscription.id, { ...renewal, action: 'confirm' })).status, 409);
+        for (const payment_status of ['refunded', 'failed', 'pending']) {
+            assert.equal((await update(subscription.id, { status: 'active', payment_status })).status, 409);
+        }
+        assert.equal((await update(subscription.id, { status: 'suspended', payment_status: 'refunded' })).status, 200);
+        assert.equal((await summary(tenant.token)).json.subscription.status, 'suspended');
+        assert.equal((await api(`/api/products/${product.id}`, { method: 'DELETE', token: tenant.token })).status, 403);
+    });
+
+    await t.test('expired subscription stays visible, blocks tenant writes, and still accepts public reviews', async () => {
+        await db.query("UPDATE subscriptions SET status = 'active', payment_status = 'paid', ends_at = LOCALTIMESTAMP - INTERVAL '1 day' WHERE id = $1", [subscription.id]);
+        const expired = await summary(tenant.token);
+        assert.equal(expired.status, 200);
+        assert.equal(expired.json.subscription.status, 'expired');
+        assert.equal(expired.json.subscription.stored_status, 'active');
+        assert.equal((await api(`/api/products/${product.id}`, { method: 'DELETE', token: tenant.token })).status, 403);
+
         const review = {
-            branch_id: branch, device_token: randomUUID(), idempotency_key: randomUUID(),
+            branch_id: branch.id, device_token: randomUUID(), idempotency_key: randomUUID(),
             taste_rating: 5, presentation_rating: 4, price_rating: 3, customer_name: 'Test Reviewer'
         };
-        const outcomes = await Promise.all(Array.from({ length: 20 }, () => submitReview(db, product, {
-            ...review, idempotency_key: randomUUID()
-        })));
-        assert.equal(outcomes.filter(result => result === 'created').length, 1);
-        assert.equal(outcomes.filter(result => result === 'conflict').length, 19);
+        const submit = body => api(`/api/products/${product.id}/reviews`, { method: 'POST', body });
+        const outcomes = await Promise.all(Array.from({ length: 20 }, () => submit({ ...review, idempotency_key: randomUUID() })));
+        assert.equal(outcomes.filter(result => result.status === 200).length, 1);
+        assert.equal(outcomes.filter(result => result.status === 409).length, 19);
         const { rows: [stored] } = await db.query(
-            "SELECT idempotency_key, review_day = (now() AT TIME ZONE 'Africa/Tripoli')::date AS tripoli FROM reviews"
+            "SELECT idempotency_key, review_day = (now() AT TIME ZONE 'Africa/Tripoli')::date AS tripoli FROM reviews WHERE product_id = $1", [product.id]
         );
         assert.equal(stored.tripoli, true);
-        assert.equal(await submitReview(db, product, { ...review, idempotency_key: stored.idempotency_key }), 'replayed');
-        assert.equal(await submitReview(db, product, { ...review, device_token: randomUUID() }), 'created');
-        assert.equal(await submitReview(db, product, { ...review, branch_id: randomUUID() }), 'unavailable');
+        assert.equal((await submit({ ...review, idempotency_key: stored.idempotency_key })).status, 200);
+        assert.equal((await submit({ ...review, device_token: randomUUID() })).status, 200);
+        assert.equal((await submit({ ...review, branch_id: otherBranch.id })).status, 404);
     });
 });

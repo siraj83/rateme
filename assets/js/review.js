@@ -251,8 +251,12 @@ function closeReviewModal() {
 
 document.getElementById('closeReview').addEventListener('click', closeReviewModal);
 
-document.getElementById('reviewForm').addEventListener('submit', async (e) => {
+const reviewForm = document.getElementById('reviewForm');
+let reviewSubmitting = false;
+
+reviewForm.addEventListener('submit', async (e) => {
   e.preventDefault();
+  if (reviewSubmitting) return;
 
   const productId = document.getElementById('reviewProdId').value;
 
@@ -292,6 +296,9 @@ document.getElementById('reviewForm').addEventListener('submit', async (e) => {
 
   };
 
+  const button = reviewForm.querySelector('[type="submit"]');
+  reviewSubmitting = true;
+  if (button) button.disabled = true;
   try {
     const browserKey = 'rateme.review.browser';
     let browser = localStorage.getItem(browserKey);
@@ -343,6 +350,9 @@ document.getElementById('reviewForm').addEventListener('submit', async (e) => {
         Locale.REVIEWS.SEND_ERROR,
         'error'
       );
+  } finally {
+    reviewSubmitting = false;
+    if (button) button.disabled = false;
   }
 });
 

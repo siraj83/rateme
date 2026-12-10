@@ -194,6 +194,29 @@ function subscriptionError(status, message) {
     return Object.assign(new Error(message), { status });
 }
 
+const administrativePaymentTransitions = {
+    pending: ['pending', 'failed'],
+    failed: ['failed', 'pending'],
+    paid: ['paid', 'refunded'],
+    refunded: ['refunded']
+};
+
+function validateNonPaymentUpdate(old, status, paymentStatus) {
+    const nextStatus = status ?? old.status;
+    const previousPayment = old.payment_status ?? 'pending';
+    const nextPayment = paymentStatus ?? previousPayment;
+    const activates = ['active', 'trial'].includes(nextStatus) && nextStatus !== old.status;
+    const changesPayment = nextPayment !== previousPayment;
+    const invalidPaymentTransition = changesPayment &&
+        !administrativePaymentTransitions[previousPayment]?.includes(nextPayment);
+    const leavesAccessAfterReversal = ['active', 'trial'].includes(nextStatus) &&
+        ['failed', 'refunded'].includes(nextPayment);
+    const changesLegacyPayment = nextStatus === 'active' && old.status === 'active' && changesPayment;
+    if (activates || invalidPaymentTransition || leavesAccessAfterReversal || changesLegacyPayment) {
+        throw subscriptionError(409, 'استخدم عملية الدفع للتفعيل، وعلّق الاشتراك أو أنهه عند عكس الدفع.');
+    }
+}
+
 async function updateSubscription(subscriptionId, data, adminId, pool = db) {
     const { action, status, payment_status: paymentStatus, plan_id: planId, ends_at: endsAt } = data;
     const reference = typeof data.payment_reference === 'string' ? data.payment_reference.trim() : '';
@@ -208,17 +231,19 @@ async function updateSubscription(subscriptionId, data, adminId, pool = db) {
     const client = await pool.connect();
     try {
         await client.query('BEGIN');
-        const { rows: [old] } = await client.query(
-            'SELECT * FROM subscriptions WHERE id = $1 FOR UPDATE', [subscriptionId]
+        const { rows: [locked] } = await client.query(
+            "SELECT *, to_char(ends_at, 'YYYY-MM-DD') AS ends_at_date FROM subscriptions WHERE id = $1 FOR UPDATE", [subscriptionId]
         );
-        if (!old) {
+        if (!locked) {
             await client.query('ROLLBACK');
             return null;
         }
 
+        const { ends_at_date: oldEndDate, ...old } = locked;
         let updated;
         if (action) {
             const targetPlan = planId || old.plan_id;
+            if (!targetPlan) throw subscriptionError(400, 'اختر باقة للاشتراك.');
             const claim = await client.query(
                 `INSERT INTO subscription_payment_operations (payment_reference, subscription_id, action, plan_id)
                  VALUES ($1, $2, $3, $4)
@@ -242,8 +267,10 @@ async function updateSubscription(subscriptionId, data, adminId, pool = db) {
                 [reference]
             );
             if (legacy.rowCount) throw subscriptionError(409, 'مرجع الدفع مرتبط بدفعة مؤكدة.');
-            if ((action === 'confirm' && old.payment_status === 'paid') ||
-                (action === 'renew' && old.payment_status !== 'paid')) {
+            const mayConfirm = ['pending', 'trial', 'active', 'expired', 'suspended'].includes(old.status) &&
+                old.payment_status !== 'paid';
+            const mayRenew = ['active', 'expired'].includes(old.status) && old.payment_status === 'paid';
+            if (action === 'confirm' ? !mayConfirm : !mayRenew) {
                 throw subscriptionError(409, 'عملية الدفع لا تتوافق مع حالة الاشتراك.');
             }
 
@@ -262,10 +289,12 @@ async function updateSubscription(subscriptionId, data, adminId, pool = db) {
             );
             updated = result.rows[0];
         } else {
-            if ((paymentStatus === 'paid' && old.payment_status !== 'paid') ||
-                (status === 'active' && old.status !== 'active') ||
-                (status === 'trial' && old.status !== 'trial')) {
-                throw subscriptionError(409, 'استخدم عملية تأكيد الدفع أو التجديد لتفعيل الاشتراك.');
+            validateNonPaymentUpdate(old, status, paymentStatus);
+            if (['active', 'trial'].includes(old.status)) {
+                const changesEnd = endsAt && endsAt !== oldEndDate;
+                if (changesEnd || (planId && planId !== old.plan_id)) {
+                    throw subscriptionError(409, 'استخدم عملية دفع لتغيير مدة الاشتراك الساري أو باقته.');
+                }
             }
             const result = await client.query(
                 `UPDATE subscriptions SET status = COALESCE($1, status),

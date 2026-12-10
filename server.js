@@ -5,7 +5,6 @@ const { rateLimit } = require('express-rate-limit');
 const cors = require('cors');
 const jwt = require('jsonwebtoken');
 const db = require('./db');
-const sharp = require('sharp');
 const bcrypt = require('bcryptjs');
 const WebSocket = require('ws');
 const multer = require('multer');
@@ -245,6 +244,9 @@ function authenticate(req, res, next) {
             process.env.JWT_SECRET
         );
 
+        if (!isUuid(decoded.user_id) || !isUuid(decoded.restaurant_id) || decoded.admin_id) {
+            return res.status(403).json({ success: false, message: 'Not a restaurant account' });
+        }
         req.user = decoded;
 
         next();
@@ -272,7 +274,7 @@ function authenticateAdmin(req, res, next) {
     try {
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
-        if (!decoded.admin_id) {
+        if (!isUuid(decoded.admin_id) || decoded.user_id || decoded.restaurant_id) {
             return res.status(403).json({
                 success: false,
                 message: 'Not admin'
@@ -500,7 +502,7 @@ app.post('/api/login', restaurantLoginLimiter, async (req, res) => {
 
         const user = result.rows[0];
 
-        const subscription = await subscriptionService.getCurrentSubscription(
+        const subscription = await subscriptionService.getLatestSubscription(
             user.restaurant_id
         );
 
@@ -555,37 +557,6 @@ app.post('/api/login', restaurantLoginLimiter, async (req, res) => {
         });
     }
 });
-
-// Current Subscription
-async function getCurrentSubscription(restaurantId) {
-
-    const result = await db.query(
-        `
-        SELECT
-            s.*,
-            p.display_name AS plan_name,
-            p.price,
-            p.max_products,
-            p.max_reviews,
-            p.max_branches
-        FROM subscriptions s
-        JOIN plans p
-            ON p.id = s.plan_id
-        WHERE
-            s.restaurant_id = $1
-            AND s.status = 'active'
-        ORDER BY s.created_at DESC
-        LIMIT 1
-        `,
-        [restaurantId]
-    );
-
-    if (result.rows.length === 0) {
-        return null;
-    }
-
-    return result.rows[0];
-}
 
 app.get('/api/subscription', authenticate, async (req, res) => {
     try {
@@ -1364,6 +1335,7 @@ app.get('/api/dashboard/branch-stats', authenticate, async (req, res) => {
 // Upload Image
 app.post('/api/upload-image', authenticate, requireActiveSubscription, handleImageUpload, async (req, res) => {
     try {
+        const sharp = require('sharp');
         console.log('Upload request received');
 
         if (!req.file) {
