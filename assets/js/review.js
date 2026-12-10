@@ -59,7 +59,7 @@ async function loadPublicRestaurant() {
 
     const logo = document.getElementById('restaurantLogo');
     if (restaurant.logo_url) {
-      logo.src = restaurant.logo_url;
+      logo.src = safeWebUrl(restaurant.logo_url);
       logo.style.display = 'inline-block';
     } else {
       logo.style.display = 'none';
@@ -78,14 +78,14 @@ async function loadPublicRestaurant() {
 
 function renderProducts() {
   const grid = document.getElementById('productsGrid');
-  grid.innerHTML = '';
+  renderMarkup(grid, '');
 
   if (!currentProducts.length) {
-    grid.innerHTML = `
+    renderMarkup(grid, safeMarkup`
       <div class="card" style="text-align:center;">
         لا توجد منتجات حالياً
       </div>
-    `;
+    `);
     return;
   }
 
@@ -93,7 +93,7 @@ function renderProducts() {
     const card = document.createElement('div');
     card.className = 'prod-card';
 
-    card.innerHTML = `
+    renderMarkup(card, safeMarkup`
       <img
         src="${product.image_url || 'https://via.placeholder.com/300x200?text=Food'}"
         alt="${product.name}"
@@ -105,10 +105,10 @@ function renderProducts() {
         ${product.price || ''} د.ل
       </div>
 
-      <button class="btn" onclick="openReviewModal('${product.id}')">
+      <button class="btn" data-action="openReviewModal" data-arg="${product.id}">
         قيّم
       </button>
-    `;
+    `);
 
     grid.appendChild(card);
   });
@@ -130,9 +130,9 @@ function renderBranchesSelector() {
     window.currentBranches || [];
 
   // إعادة بناء قائمة الفروع
-  select.innerHTML = `
+  renderMarkup(select, safeMarkup`
     <option value="">اختر الفرع</option>
-  `;
+  `);
 
   branches.forEach(branch => {
     const option = document.createElement('option');
@@ -194,11 +194,11 @@ function initStarRatings() {
     const targetId = container.dataset.target;
     const input = document.getElementById(targetId);
 
-    container.innerHTML = '';
+    renderMarkup(container, '');
 
     for (let i = 1; i <= 5; i++) {
       const star = document.createElement('span');
-      star.innerHTML = '★';
+      renderMarkup(star, '★');
       star.dataset.value = i;
 
       star.addEventListener('click', () => {

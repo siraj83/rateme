@@ -3,7 +3,7 @@ const { isUuid, submitReview } = require('./services/reviewService');
 const express = require('express');
 const { rateLimit } = require('express-rate-limit');
 const cors = require('cors');
-const jwt = require('jsonwebtoken');
+const sessions = require('./services/sessionService');
 const db = require('./db');
 const bcrypt = require('bcryptjs');
 const WebSocket = require('ws');
@@ -26,6 +26,13 @@ function createSlug(value) {
         .replace(/[^\p{L}\p{N}]+/gu, '-')
         .replace(/^-+|-+$/g, '');
 }
+
+app.use((_req, res, next) => {
+    res.set('Content-Security-Policy',
+        "script-src 'self' https://cdn.jsdelivr.net https://unpkg.com; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'");
+    res.set('X-Content-Type-Options', 'nosniff');
+    next();
+});
 
 app.get('/', (req, res) => {
     res.sendFile(path.join(__dirname, 'views', 'landing', 'landing.html'));
@@ -58,7 +65,12 @@ app.get('/review', (req, res) => {
 app.get('/health', async (req, res) => {
     try {
         const result = await db.withContext({ scope: 'readiness' },
-            () => db.query('SELECT rateme_access.ready() AS ready'));
+            () => db.query(`SELECT rateme_access.ready()
+                AND row_security_active('rateme_access.sessions')
+                AND has_table_privilege('rateme_access.sessions','SELECT')
+                AND has_table_privilege('rateme_access.sessions','INSERT')
+                AND has_table_privilege('rateme_access.sessions','DELETE')
+                AND (SELECT count(*) = 0 FROM rateme_access.sessions) AS ready`));
         if (result.rows[0]?.ready !== true) throw new Error('Database authorization unavailable');
 
         res.status(200).json({
@@ -228,85 +240,63 @@ const registerLimiter = rateLimit({
     }
 });
 
-function authenticate(req, res, next) {
-    const authHeader = req.headers.authorization;
+const safeMethods = new Set(['GET', 'HEAD', 'OPTIONS']);
 
-    if (!authHeader) {
-        return res.status(401).json({
-            success: false,
-            message: 'No token provided'
-        });
-    }
-
-    const token = authHeader.split(' ')[1];
-
-    try {
-        const decoded = jwt.verify(
-            token,
-            process.env.JWT_SECRET
-        );
-
-        if (!isUuid(decoded.user_id) || !isUuid(decoded.restaurant_id) || decoded.admin_id) {
-            return res.status(403).json({ success: false, message: 'Not a restaurant account' });
+function authenticateKind(kind) {
+    return async (req, res, next) => {
+        try {
+            const decoded = await sessions.read(req, kind);
+            if (!decoded) return res.status(401).json({ success: false, message: 'انتهت صلاحية الجلسة.' });
+            const proceed = () => {
+                if (kind === 'restaurant') {
+                    req.user = decoded;
+                    return db.withContext({ scope: 'tenant', tenant: decoded.restaurant_id }, next);
+                }
+                req.admin = decoded;
+                const path = req.route.path;
+                const context = { scope: 'admin_read', actor: decoded.admin_id };
+                if (req.method === 'PUT' && path === '/api/admin/subscriptions/:id') {
+                    if (!isUuid(req.params.id)) return res.status(400).json({ success: false });
+                    context.scope = 'payment';
+                    context.target = req.params.id;
+                    context.payment = typeof req.body?.payment_reference === 'string' ? req.body.payment_reference.trim() : '';
+                } else if (path.endsWith('/activity')) {
+                    context.scope = 'activity';
+                    context.tenant = isUuid(req.params.id) ? req.params.id : '';
+                } else if (req.method === 'PUT' && path === '/api/admin/plans/:id') {
+                    context.scope = 'plan_write';
+                    context.target = isUuid(req.params.id) ? req.params.id : '';
+                } else if (req.method === 'PUT' && path === '/api/admin/platform-settings') {
+                    context.scope = 'settings_write';
+                }
+                db.withContext(context, next);
+            };
+            if (safeMethods.has(req.method)) return proceed();
+            sessions.protect(kind)(req, res, proceed);
+        } catch (error) {
+            console.error('Session lookup failed:', error.code);
+            res.status(503).json({ success: false, message: 'تعذّر التحقق من الجلسة.' });
         }
-        req.user = decoded;
-        db.withContext({ scope: 'tenant', tenant: decoded.restaurant_id }, next);
-
-    } catch (error) {
-        return res.status(401).json({
-            success: false,
-            message: 'Invalid token'
-        });
-    }
+    };
 }
 
-function authenticateAdmin(req, res, next) {
-    const authHeader = req.headers.authorization;
-
-    if (!authHeader) {
-        return res.status(401).json({
-            success: false,
-            message: 'No token provided'
-        });
-    }
-
-    const token = authHeader.split(' ')[1];
-
-    try {
-        const decoded = jwt.verify(token, process.env.JWT_SECRET);
-
-        if (!isUuid(decoded.admin_id) || decoded.user_id || decoded.restaurant_id) {
-            return res.status(403).json({
-                success: false,
-                message: 'Not admin'
-            });
+const authenticate = authenticateKind('restaurant');
+const authenticateAdmin = authenticateKind('admin');
+app.get('/api/session/csrf/:kind', sessions.csrf);
+app.get('/api/session/restaurant', authenticate, (req, res) =>
+    res.set('Cache-Control', 'no-store').json({ success: true, user: req.user }));
+app.get('/api/session/admin', authenticateAdmin, (req, res) =>
+    res.set('Cache-Control', 'no-store').json({ success: true, admin: req.admin }));
+for (const kind of ['restaurant', 'admin']) {
+    app.post(`/api/session/${kind}/logout`, sessions.protect(kind), async (req, res) => {
+        try {
+            await sessions.revoke(req, res, kind);
+            res.status(204).end();
+        } catch (error) {
+            console.error('Session revoke failed:', error.code);
+            res.sendStatus(503);
         }
-
-        req.admin = decoded;
-        const path = req.route.path;
-        const context = { scope: 'admin_read', actor: decoded.admin_id };
-        if (req.method === 'PUT' && path === '/api/admin/subscriptions/:id') {
-            if (!isUuid(req.params.id)) return res.status(400).json({ success: false });
-            context.scope = 'payment';
-            context.target = req.params.id;
-            context.payment = typeof req.body?.payment_reference === 'string' ? req.body.payment_reference.trim() : '';
-        } else if (path.endsWith('/activity')) {
-            context.scope = 'activity';
-            context.tenant = isUuid(req.params.id) ? req.params.id : '';
-        } else if (req.method === 'PUT' && path === '/api/admin/plans/:id') {
-            context.scope = 'plan_write';
-            context.target = isUuid(req.params.id) ? req.params.id : '';
-        } else if (req.method === 'PUT' && path === '/api/admin/platform-settings') {
-            context.scope = 'settings_write';
-        }
-        db.withContext(context, next);
-
-    } catch (error) {
-        return res.status(401).json({
-            success: false,
-            message: 'Invalid token'
-        });
-    }
+    });
 }
 
 app.get('/api/platform-branding', (_req, _res, next) => db.withContext({ scope: 'branding' }, next), async (req, res) => {
@@ -346,7 +336,7 @@ app.get('/api/platform-branding', (_req, _res, next) => db.withContext({ scope: 
 });
 
 // Admin
-app.post('/api/admin/login', adminLoginLimiter, async (req, res) => {
+app.post('/api/admin/login', adminLoginLimiter, sessions.protect('guest'), async (req, res) => {
     try {
         const { username, password } = req.body;
 
@@ -374,25 +364,10 @@ app.post('/api/admin/login', adminLoginLimiter, async (req, res) => {
             });
         }
 
-        const token = jwt.sign(
-            {
-                admin_id: admin.id,
-                username: admin.username
-            },
-            process.env.JWT_SECRET,
-            {
-                expiresIn: '7d'
-            }
-        );
 
-        res.json({
-            success: true,
-            token,
-            admin: {
-                id: admin.id,
-                username: admin.username
-            }
-        });
+        const identity = { admin_id: admin.id, id: admin.id, username: admin.username };
+        await sessions.issue(req, res, 'admin', identity);
+        res.json({ success: true, admin: { id: admin.id, username: admin.username } });
 
     } catch (error) {
         console.error(error);
@@ -485,7 +460,7 @@ app.put('/api/admin/subscriptions/:id', authenticateAdmin, async (req, res) => {
     }
 });
 
-app.post('/api/login', restaurantLoginLimiter, async (req, res) => {
+app.post('/api/login', restaurantLoginLimiter, sessions.protect('guest'), async (req, res) => {
     try {
         const { phone, password } = req.body;
 
@@ -520,21 +495,8 @@ app.post('/api/login', restaurantLoginLimiter, async (req, res) => {
         const subscription = await db.withContext({ scope: 'tenant', tenant: user.restaurant_id },
             () => subscriptionService.getLatestSubscription(user.restaurant_id));
 
-        const token = jwt.sign(
-            {
-                user_id: user.id,
-                restaurant_id: user.restaurant_id
-            },
-            process.env.JWT_SECRET,
-            {
-                expiresIn: '7d'
-            }
-        );
 
-        res.json({
-            success: true,
-            token,
-            user: {
+        const identity = {
                 id: user.id,
                 phone: user.phone,
                 email: user.email,
@@ -543,8 +505,9 @@ app.post('/api/login', restaurantLoginLimiter, async (req, res) => {
                 slug: user.slug,
                 logo_url: user.logo_url,
                 plan_name: subscription?.plan_name || 'غير محددة'
-            }
-        });
+        };
+        await sessions.issue(req, res, 'restaurant', { ...identity, user_id: user.id });
+        res.json({ success: true, user: identity });
 
     } catch (error) {
         console.error(error);
@@ -586,27 +549,20 @@ app.get('/api/subscription', authenticate, async (req, res) => {
 });
 
 // Delete Old Image if Changeed
-async function deleteImageFromStorage(imageUrl) {
+async function deleteImageFromStorage(imageUrl, restaurantId) {
     if (!imageUrl) return;
-
     try {
         const bucket = process.env.SUPABASE_BUCKET;
-        const marker = `/storage/v1/object/public/${bucket}/`;
-
-        const index = imageUrl.indexOf(marker);
-
-        if (index === -1) return;
-
-        const filePath = imageUrl.substring(index + marker.length);
-
-        await supabase.storage
-            .from(bucket)
-            .remove([filePath]);
-
-        console.log('Deleted old image:', filePath);
-
-    } catch (error) {
-        console.error('Delete image error:', error.message);
+        const url = new URL(imageUrl);
+        const storage = new URL(process.env.SUPABASE_URL);
+        const prefix = `/storage/v1/object/public/${bucket}/${restaurantId}/products/`;
+        if (!bucket || url.origin !== storage.origin || !url.pathname.startsWith(prefix)) return;
+        const name = url.pathname.slice(prefix.length);
+        if (!/^[a-z0-9-]+\.webp$/i.test(name)) return;
+        const { error } = await supabase.storage.from(bucket).remove([`${restaurantId}/products/${name}`]);
+        if (error) console.warn('Image removal failed:', error.statusCode);
+    } catch {
+        console.warn('Image removal could not validate the stored URL');
     }
 }
 
@@ -790,7 +746,7 @@ app.put('/api/products/:id', authenticate, requireActiveSubscription, async (req
             image_url &&
             oldProduct.rows[0].image_url !== image_url
         ) {
-            await deleteImageFromStorage(oldProduct.rows[0].image_url);
+            await deleteImageFromStorage(oldProduct.rows[0].image_url, req.user.restaurant_id);
         }
 
         res.json({
@@ -932,7 +888,7 @@ app.put('/api/restaurant/me', authenticate, async (req, res) => {
             logo_url &&
             oldRestaurant.rows[0].logo_url !== logo_url
         ) {
-            await deleteImageFromStorage(oldRestaurant.rows[0].logo_url);
+            await deleteImageFromStorage(oldRestaurant.rows[0].logo_url, req.user.restaurant_id);
         }
 
         res.json({
@@ -1459,7 +1415,6 @@ app.post('/api/upload-image', authenticate, requireActiveSubscription, handleIma
         }
 
 
-        console.log('Uploading to path:', fileName);
 
         const { error } = await supabase.storage
             .from(process.env.SUPABASE_BUCKET)
@@ -1468,7 +1423,6 @@ app.post('/api/upload-image', authenticate, requireActiveSubscription, handleIma
                 upsert: false
             });
 
-        console.log('Upload error:', error);
 
         if (error) {
             return res.status(500).json({
@@ -1497,7 +1451,7 @@ app.post('/api/upload-image', authenticate, requireActiveSubscription, handleIma
 });
 
 // Register
-app.post('/api/register', registerLimiter, (req, _res, next) => {
+app.post('/api/register', registerLimiter, sessions.protect('guest'), (req, _res, next) => {
     req.registrationId = randomUUID();
     db.withContext({ scope: 'register', tenant: req.registrationId,
         phone: typeof req.body?.phone === 'string' ? req.body.phone : '' }, next);
@@ -1644,23 +1598,10 @@ app.post('/api/register', registerLimiter, (req, _res, next) => {
 
         const user = userResult.rows[0];
 
-        const token = jwt.sign(
-            {
-                user_id: user.id,
-                restaurant_id: restaurant.id
-            },
-            process.env.JWT_SECRET,
-            {
-                expiresIn: '7d'
-            }
-        );
 
         await client.query('COMMIT');
 
-        res.json({
-            success: true,
-            token,
-            user: {
+        const identity = {
                 id: user.id,
                 phone: user.phone,
                 email: user.email,
@@ -1669,8 +1610,9 @@ app.post('/api/register', registerLimiter, (req, _res, next) => {
                 slug: restaurant.slug,
                 logo_url: restaurant.logo_url,
                 plan_name: selectedPlanResult.rows[0].display_name || selectedPlanResult.rows[0].name
-            }
-        });
+        };
+        await sessions.issue(req, res, 'restaurant', { ...identity, user_id: user.id });
+        res.json({ success: true, user: identity });
 
     } catch (error) {
         await client.query('ROLLBACK');
@@ -2151,6 +2093,7 @@ app.get('/api/admin/subscriptions/:id/invoice', authenticateAdmin, async (req, r
         });
 
         const page = await browser.newPage();
+        await page.setJavaScriptEnabled(false);
         await page.setContent(html, {
             waitUntil: 'domcontentloaded',
             timeout: 60000

@@ -78,11 +78,11 @@
         }
 
         if (!branches.length) {
-            container.innerHTML = `
+            renderMarkup(container, safeMarkup`
                 <p style="color:var(--text-muted);">
                     لا توجد فروع مضافة حالياً
                 </p>
-            `;
+            `);
 
             return;
         }
@@ -93,9 +93,8 @@
                 ?.currentRestaurantSlug ||
             '';
 
-        container.innerHTML =
-            branches
-                .map(branch => `
+        renderMarkup(container, branches
+                .map(branch => safeMarkup`
                     <div class="branch-card">
 
                         <div class="branch-info">
@@ -104,7 +103,7 @@
                                 ${branch.name}
 
                                 ${branch.is_main
-                        ? `
+                        ? safeMarkup`
                                             <span class="main-branch-badge">
                                                 <i class="fas fa-star"></i>
                                                 الفرع الرئيسي
@@ -122,7 +121,7 @@
 
                             ${branch.slug &&
                         restaurantSlug
-                        ? `
+                        ? safeMarkup`
                                         <div class="branch-review-link">
 
                                             <input
@@ -141,7 +140,7 @@
                                             <button
                                                 type="button"
                                                 class="branch-action-btn"
-                                                onclick="copyBranchReviewLink('${branch.id}')"
+                                                data-action="copyBranchReviewLink" data-arg="${branch.id}"
                                             >
                                                 نسخ الرابط
                                             </button>
@@ -152,7 +151,7 @@
                     }
 
                             ${branch.google_maps_url
-                        ? `
+                        ? safeMarkup`
                                         <a
                                             href="${branch.google_maps_url}"
                                             target="_blank"
@@ -171,7 +170,7 @@
                             <button
                                 type="button"
                                 class="branch-action-btn branch-qr-btn"
-                                onclick="openBranchQR('${branch.id}')"
+                                data-action="openBranchQR" data-arg="${branch.id}"
                             >
                                 <i class="fas fa-qrcode"></i>
                                 QR
@@ -180,7 +179,7 @@
                             <button
                                 type="button"
                                 class="branch-action-btn branch-edit-btn"
-                                onclick="openBranchEditModal('${branch.id}')"
+                                data-action="openBranchEditModal" data-arg="${branch.id}"
                             >
                                 <i class="fas fa-pen"></i>
                                 تعديل
@@ -188,11 +187,11 @@
 
                             ${branch.is_main
                         ? ''
-                        : `
+                        : safeMarkup`
                                         <button
                                             type="button"
                                             class="branch-action-btn branch-delete-btn"
-                                            onclick="deleteBranch('${branch.id}')"
+                                            data-action="deleteBranch" data-arg="${branch.id}"
                                         >
                                             <i class="fas fa-trash-alt"></i>
                                             حذف
@@ -203,8 +202,7 @@
                         </div>
 
                     </div>
-                `)
-                .join('');
+                `));
     }
 
 
@@ -230,7 +228,7 @@
         }
 
         if (!branches.length) {
-            container.innerHTML = `
+            renderMarkup(container, safeMarkup`
                 <div class="archived-empty-state">
 
                     <i class="fas fa-box-open"></i>
@@ -244,14 +242,13 @@
                     </p>
 
                 </div>
-            `;
+            `);
 
             return;
         }
 
-        container.innerHTML =
-            branches
-                .map(branch => `
+        renderMarkup(container, branches
+                .map(branch => safeMarkup`
                     <div
                         class="branch-card archived-branch-card"
                     >
@@ -279,7 +276,7 @@
                             </p>
 
                             ${branch.google_maps_url
-                        ? `
+                        ? safeMarkup`
                                         <a
                                             href="${branch.google_maps_url}"
                                             target="_blank"
@@ -307,8 +304,7 @@
                         </div>
 
                     </div>
-                `)
-                .join('');
+                `));
 
         container
             .querySelectorAll(
@@ -462,18 +458,17 @@
                 !data.branches ||
                 !data.branches.length
             ) {
-                container.innerHTML = `
+                renderMarkup(container, safeMarkup`
                     <p style="color:var(--text-muted);">
                         لا توجد فروع حالياً
                     </p>
-                `;
+                `);
 
                 return;
             }
 
-            container.innerHTML =
-                data.branches
-                    .map(branch => `
+            renderMarkup(container, data.branches
+                    .map(branch => safeMarkup`
                         <div class="branch-stat-card">
 
                             <strong>
@@ -507,8 +502,7 @@
                             </small>
 
                         </div>
-                    `)
-                    .join('');
+                    `));
 
         } catch (error) {
             if (error?.status === 401) {
@@ -541,7 +535,7 @@
             editingBranchId;
 
         const originalButtonText =
-            submitButton?.innerHTML;
+            snapshotMarkup(submitButton);
 
         let saveSucceeded = false;
 
@@ -600,16 +594,15 @@
                 submitButton.disabled =
                     true;
 
-                submitButton.innerHTML =
-                    isEditing
-                        ? `
+                renderMarkup(submitButton, isEditing
+                        ? safeMarkup`
                             <i class="fas fa-spinner fa-spin"></i>
                             جاري حفظ التعديلات...
                         `
-                        : `
+                        : safeMarkup`
                             <i class="fas fa-spinner fa-spin"></i>
                             جاري إضافة الفرع...
-                        `;
+                        `);
             }
 
             const url =
@@ -677,8 +670,7 @@
                 submitButton.disabled =
                     false;
 
-                submitButton.innerHTML =
-                    originalButtonText;
+                renderMarkup(submitButton, originalButtonText);
             }
         }
 
@@ -816,10 +808,10 @@
             );
 
         if (submitButton) {
-            submitButton.innerHTML = `
+            renderMarkup(submitButton, safeMarkup`
                 <i class="fas fa-save"></i>
                 حفظ التعديلات
-            `;
+            `);
         }
 
         document
@@ -886,13 +878,12 @@
         }
 
         const originalText =
-            button.innerHTML;
+            snapshotMarkup(button);
 
         button.disabled =
             true;
 
-        button.innerHTML =
-            'جاري الحذف...';
+        renderMarkup(button, 'جاري الحذف...');
 
         try {
 
@@ -967,8 +958,7 @@
             button.disabled =
                 false;
 
-            button.innerHTML =
-                originalText;
+            renderMarkup(button, originalText);
         }
     }
 
@@ -1017,15 +1007,15 @@
         }
 
         const originalContent =
-            button.innerHTML;
+            snapshotMarkup(button);
 
         button.disabled =
             true;
 
-        button.innerHTML = `
+        renderMarkup(button, safeMarkup`
             <i class="fas fa-spinner fa-spin"></i>
             جاري إعادة التفعيل...
-        `;
+        `);
 
         try {
 
@@ -1095,8 +1085,7 @@
                 button.disabled =
                     false;
 
-                button.innerHTML =
-                    originalContent;
+                renderMarkup(button, originalContent);
             }
         }
     }
@@ -1138,10 +1127,10 @@
             submitButton.disabled =
                 false;
 
-            submitButton.innerHTML = `
+            renderMarkup(submitButton, safeMarkup`
                 <i class="fas fa-plus"></i>
                 إضافة الفرع
-            `;
+            `);
         }
 
         document

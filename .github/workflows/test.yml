@@ -29,4 +29,5 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci
+      - run: echo "CHROME_BIN=$(command -v google-chrome)" >> "$GITHUB_ENV"
       - run: npm test

@@ -129,7 +129,7 @@
         }
 
         if (logoUrl) {
-            logoPreview.src = logoUrl;
+            logoPreview.src = safeWebUrl(logoUrl);
             logoPreview.style.display =
                 'block';
         } else {
@@ -151,14 +151,14 @@
         }
 
         const originalContent =
-            button.innerHTML;
+            snapshotMarkup(button);
 
         button.disabled = true;
 
-        button.innerHTML = `
+        renderMarkup(button, safeMarkup`
             <i class="fas fa-spinner fa-spin"></i>
             جاري الحفظ...
-        `;
+        `);
 
         try {
 
@@ -247,28 +247,7 @@
             const restaurant =
                 data.restaurant;
 
-            const currentUser =
-                JSON.parse(
-                    localStorage.getItem(
-                        'user'
-                    ) || '{}'
-                );
 
-            localStorage.setItem(
-                'user',
-                JSON.stringify({
-                    ...currentUser,
-
-                    restaurant_name:
-                        restaurant.name,
-
-                    slug:
-                        restaurant.slug,
-
-                    logo_url:
-                        restaurant.logo_url
-                })
-            );
 
             window.currentRestaurantSlug =
                 restaurant.slug || '';
@@ -331,8 +310,7 @@
 
         } finally {
             button.disabled = false;
-            button.innerHTML =
-                originalContent;
+            renderMarkup(button, originalContent);
         }
     }
 

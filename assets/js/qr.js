@@ -74,7 +74,7 @@
             throw new Error('مكتبة QRCodeStyling غير محملة');
         }
 
-        target.innerHTML = '';
+        renderMarkup(target, '');
 
         qrInstance = new QRCodeStyling({
             ...DEFAULT_OPTIONS,
@@ -144,7 +144,7 @@
         const target = getElement(container);
 
         if (target) {
-            target.innerHTML = '';
+            renderMarkup(target, '');
         }
 
         qrInstance = null;
