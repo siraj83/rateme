@@ -63,6 +63,26 @@ test('review form ignores a double submit and reuses the request ID after a fail
     await retry;
 });
 
+test('Chromium renders untrusted labels literally and blocks executable URLs', { skip: !process.env.CHROME_BIN }, async t => {
+    const browser = await require('puppeteer').launch({ executablePath:process.env.CHROME_BIN, headless:'new', args:['--no-sandbox'] });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.goto('http://127.0.0.1').catch(() => {});
+    await page.setContent('<main id="target"></main>');
+    await page.addScriptTag({ path:require.resolve('../assets/js/common/markup.js') });
+    const result = await page.evaluate(() => {
+        const text = '<img src=x onerror="window.executed=true">';
+        const value = '" onclick="window.executed=true';
+        const target = document.querySelector('#target');
+        renderMarkup(target, safeMarkup`<b>${text}</b><a href="${'javascript:window.executed=true'}" title="${value}">go</a>`);
+        target.querySelector('a').click();
+        return { literal:target.querySelector('b').textContent === text,
+            rejected:!target.querySelector('a').hasAttribute('href'),
+            handler:target.querySelector('[onclick],[onerror]') !== null, executed:Boolean(window.executed) };
+    });
+    assert.deepEqual(result,{literal:true,rejected:true,handler:false,executed:false});
+});
+
 const connectionString = process.env.TEST_DATABASE_URL;
 test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionString }, async t => {
     const url = new URL(connectionString);
@@ -130,13 +150,26 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
         GRANT rateme_runtime TO rateme_http_test;
     `);
     await db.query(await readFile(require.resolve('../migrations/002_runtime_rls.sql'), 'utf8'));
+    await db.query(await readFile(require.resolve('../migrations/003_server_sessions.sql'), 'utf8'));
+    const readinessMigration = await readFile(require.resolve('../migrations/004_session_readiness.sql'), 'utf8');
+    await db.query(readinessMigration);
     const runtimeUrl = new URL(url);
     runtimeUrl.username = 'rateme_http_test';
     runtimeUrl.password = 'isolated-http-fixture';
     process.env.DATABASE_URL = runtimeUrl.toString();
     process.env.DATABASE_SSL = 'disable';
     process.env.JWT_SECRET = 'local-test-signing-key';
-    process.env.SUPABASE_URL = 'http://127.0.0.1:1';
+    process.env.SUPABASE_URL = 'https://staging-storage.invalid';
+    process.env.SUPABASE_BUCKET = 'fixture-images';
+    const storageCalls = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (input, options) => {
+        const url = new URL(typeof input === 'string' ? input : input.url || input);
+        if (url.origin !== process.env.SUPABASE_URL) return originalFetch(input, options);
+        storageCalls.push({ path: url.pathname, method: options.method, body: options.body });
+        return Promise.resolve(Response.json(options.method === 'DELETE' ? [] : { Key: url.pathname }));
+    };
+    t.after(() => { globalThis.fetch = originalFetch; });
     process.env.SUPABASE_SERVICE_KEY = 'local-test-storage-key';
     const app = require('../server');
     const server = app.listen(0, '127.0.0.1');
@@ -146,18 +179,38 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
     const hash = await require('bcryptjs').hash('fixture-admin-password', 4);
     await db.query("INSERT INTO platform_admins (username,password_hash) VALUES ('fixture-admin',$1)", [hash]);
     const base = `http://127.0.0.1:${server.address().port}`;
-    async function api(path, { method = 'GET', token, body } = {}) {
-        const headers = {};
-        if (token) headers.authorization = `Bearer ${token}`;
-        if (body) headers['content-type'] = 'application/json';
-        const response = await fetch(base + path, { method, headers, body: body && JSON.stringify(body) });
-        return { status: response.status, json: await response.json() };
+    const origin = base.replace('http:', 'https:');
+    function cookies(response) {
+        return response.headers.getSetCookie().filter(value => !value.includes('Expires=Thu, 01 Jan 1970'))
+            .map(value => value.split(';')[0]).join('; ');
+    }
+    async function api(path, { method = 'GET', token, body, wrongOrigin, skipCsrf, wrongCsrf } = {}) {
+        const headers = { 'x-forwarded-proto': 'https', origin: wrongOrigin || origin };
+        if (token) headers.cookie = token.cookie;
+        if (body && !(body instanceof FormData)) headers['content-type'] = 'application/json';
+        const bootstrap = ['/api/admin/login','/api/login','/api/register'].includes(path);
+        if (!skipCsrf && method !== 'GET' && (token || bootstrap)) {
+            const csr = await fetch(base + '/api/session/csrf/' + (bootstrap ? 'guest' : token.kind), {
+                headers: { 'x-forwarded-proto': 'https', ...(token ? { cookie: token.cookie } : {}) }
+            });
+            if (csr.ok) {
+                headers['x-csrf-token'] = wrongCsrf ? '0'.repeat(64) : (await csr.json()).csrfToken;
+                if (bootstrap) headers.cookie = cookies(csr);
+            }
+        }
+        const response = await fetch(base + path, { method, headers, body: body instanceof FormData ? body : body && JSON.stringify(body) });
+        const content = await response.text();
+        const kind = path.includes('/admin/login') ? 'admin' : 'restaurant';
+        return { status: response.status, json: content ? JSON.parse(content) : null,
+            headers: response.headers, session: { kind, cookie: cookies(response) } };
     }
     const login = await api('/api/admin/login', {
         method: 'POST', body: { username: 'fixture-admin', password: 'fixture-admin-password' }
     });
     assert.equal(login.status, 200);
-    const admin = login.json.token;
+    assert.equal(login.json.token, undefined);
+    assert.match(login.headers.get('set-cookie'), /HttpOnly; Secure; SameSite=Lax/);
+    const admin = login.session;
     await t.test('readiness fails when a required runtime grant is removed', async () => {
         assert.equal((await api('/health')).status, 200);
         await db.query('REVOKE INSERT ON subscription_payment_operations FROM rateme_runtime');
@@ -169,12 +222,29 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
         assert.equal((await api('/health')).status, 200);
     });
 
+    await t.test('readiness requires scoped session visibility without returning session data', async () => {
+        const base = await api('/health');
+        assert.deepEqual(base.json, { success: true, status: 'ok' });
+        const appDb = require('../db');
+        assert.equal((await appDb.query('SELECT digest FROM rateme_access.sessions')).rowCount, 0);
+        await db.query("ALTER POLICY rateme_session_read ON rateme_access.sessions USING (false)");
+        try {
+            const unavailable = await api('/health');
+            assert.equal(unavailable.status, 503);
+            assert.deepEqual(unavailable.json, { success: false, status: 'unavailable' });
+        } finally {
+            await db.query("ALTER POLICY rateme_session_read ON rateme_access.sessions USING (rateme_access.ctx('scope') = 'session' AND digest = rateme_access.ctx('target'))");
+        }
+        assert.equal((await api('/health')).status, 200);
+    });
+
     async function register(phone) {
         const result = await api('/api/register', {
             method: 'POST', body: { restaurant_name: 'Fixture', phone, password: 'fixture-sign-in-password' }
         });
         assert.equal(result.status, 200, JSON.stringify(result.json));
-        return { token: result.json.token, restaurant: result.json.user.restaurant_id };
+        assert.equal(result.json.token, undefined);
+        return { token: result.session, restaurant: result.json.user.restaurant_id };
     }
     function summary(token) { return api('/api/subscription', { token }); }
     function update(id, body, token = admin) {
@@ -195,6 +265,79 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
     const { rows: [otherBranch] } = await db.query('SELECT id FROM branches WHERE restaurant_id = $1', [other.restaurant]);
     const { rows: [branch] } = await db.query('SELECT id FROM branches WHERE restaurant_id = $1', [tenant.restaurant]);
     const { rows: [product] } = await db.query("INSERT INTO products (restaurant_id, name) VALUES ($1, 'Fixture product') RETURNING id", [tenant.restaurant]);
+    await t.test('CSRF, role isolation, expiry, and logout prevent session replay', async () => {
+        const loginBody = { username: 'fixture-admin', password: 'fixture-admin-password' };
+        assert.equal((await api('/api/admin/login', { method: 'POST', body: loginBody, skipCsrf: true })).status, 403);
+        assert.equal((await api('/api/admin/login', { method: 'POST', body: loginBody, wrongOrigin: 'https://foreign.invalid' })).status, 403);
+        const path = '/api/restaurant/me';
+        for (const flags of [{skipCsrf:true}, {wrongCsrf:true}, {wrongOrigin:'https://foreign.invalid'}]) {
+            assert.equal((await api(path,{method:'PUT',token:tenant.token,body:{name:'Blocked'},...flags})).status,403);
+        }
+        const body = { phone:'0910000001', password:'fixture-sign-in-password' };
+        const fresh = await api('/api/login', { method:'POST', body });
+        assert.equal(fresh.status,200);
+        assert.equal((await api('/api/session/admin',{token:fresh.session})).status,401);
+        assert.equal((await api('/api/session/restaurant/logout',{method:'POST',token:fresh.session})).status,204);
+        assert.equal((await summary(fresh.session)).status,401);
+
+        const expired = await api('/api/login', { method:'POST', body });
+        const raw = expired.session.cookie.split('=')[1];
+        const digest = require('node:crypto').createHash('sha256').update(raw).digest('hex');
+        await db.query("UPDATE rateme_access.sessions SET expires_at=now()-interval '1 second' WHERE digest=$1",[digest]);
+        assert.equal((await summary(expired.session)).status,401);
+        assert.equal((await summary(tenant.token)).status,200);
+    });
+
+    await t.test('image validation, WebP conversion, and cleanup ownership', async () => {
+        const sharp = require('sharp');
+        const image = sharp({ create: { width: 1500, height: 100, channels: 3, background: 'navy' } });
+        const valid = await image.clone().png().toBuffer();
+        function upload(bytes, type = 'image/png', flags = {}) {
+            const body = new FormData();
+            body.append('image', new Blob([bytes], { type }), 'fixture');
+            return api('/api/upload-image', { method: 'POST', token: tenant.token, body, ...flags });
+        }
+        assert.equal((await upload(valid, 'image/png', { token: null })).status, 401);
+        assert.equal((await upload(valid, 'image/png', { skipCsrf: true })).status, 403);
+        assert.equal((await upload(Buffer.from('corrupted'))).status, 422);
+        assert.equal((await upload(valid, 'image/gif')).status, 415);
+        assert.equal((await upload(await image.clone().gif().toBuffer())).status, 415);
+        assert.equal((await upload(Buffer.alloc(5 * 1024 * 1024 + 1))).status, 413);
+        assert.equal(storageCalls.length, 0);
+        const uploaded = await upload(valid);
+        assert.equal(uploaded.status, 200);
+        const ownUrl = uploaded.json.url;
+        const ownPath = new URL(ownUrl).pathname.split('/fixture-images/')[1];
+        assert.match(ownPath, new RegExp('^' + tenant.restaurant + '/products/'));
+        const payload = storageCalls[0].body;
+        const bytes = payload instanceof FormData
+            ? Buffer.from(await [...payload.values()].find(value => value instanceof Blob).arrayBuffer())
+            : Buffer.from(payload);
+        const metadata = await sharp(bytes).metadata();
+        assert.equal(metadata.format, 'webp');
+        assert.equal(metadata.width, 1200);
+
+        const foreignUrl = `https://staging-storage.invalid/storage/v1/object/public/fixture-images/${other.restaurant}/products/other.webp`;
+        const create = await api('/api/products', {
+            method: 'POST', token: tenant.token, body: { name: 'Image fixture', image_url: foreignUrl }
+        });
+        assert.equal(create.status, 200);
+        const path = '/api/products/' + create.json.product.id;
+        const replaced = await api(path, {
+            method: 'PUT', token: tenant.token, body: { name: 'Image fixture', image_url: ownUrl }
+        });
+        assert.equal(replaced.status, 200);
+        assert.equal(storageCalls.filter(call => call.method === 'DELETE').length, 0);
+        const nextPath = `${tenant.restaurant}/products/replacement.webp`;
+        const nextUrl = 'https://staging-storage.invalid/storage/v1/object/public/fixture-images/' + nextPath;
+        assert.equal((await api(path, {
+            method: 'PUT', token: tenant.token, body: { name: 'Image fixture', image_url: nextUrl }
+        })).status, 200);
+        assert.equal((await api(path, { method: 'DELETE', token: tenant.token })).status, 200);
+        const removals = storageCalls.filter(call => call.method === 'DELETE');
+        assert.deepEqual(removals.map(call => JSON.parse(call.body).prefixes), [[ownPath], [nextPath]]);
+    });
+
     await t.test('runtime role cannot enumerate credentials, bypass tenant scope or alter the payment ledger', async () => {
         const appDb = require('../db');
         assert.equal((await appDb.query('SELECT id FROM restaurants')).rowCount, 0);
@@ -223,8 +366,8 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
         assert.equal((await update(subscription.id, { status: 'active', payment_status: 'pending' })).status, 200);
         assert.equal((await update(subscription.id, { status: 'active', ends_at: '2099-01-01' })).status, 409);
         assert.equal((await api(`/api/products/${product.id}`, { method: 'DELETE', token: other.token })).status, 404);
-        assert.equal((await summary(admin)).status, 403);
-        assert.equal((await update(subscription.id, { status: 'suspended' }, other.token)).status, 403);
+        assert.equal((await summary(admin)).status, 401);
+        assert.equal((await update(subscription.id, { status: 'suspended' }, other.token)).status, 401);
     });
 
     await t.test('administrator confirms and renews once under concurrent HTTP retries', async () => {

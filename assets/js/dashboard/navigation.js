@@ -95,19 +95,8 @@
 
 
     function logout() {
-
-        localStorage.removeItem(
-            'user'
-        );
-
-        localStorage.removeItem(
-            'token'
-        );
-
-        window.location.href =
-            '/login';
+        RateMeSession.logout('restaurant').catch(error => showToast(error.message, 'error'));
     }
-
 
     function initializeNavigationEvents() {
 

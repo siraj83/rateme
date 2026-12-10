@@ -21,17 +21,16 @@ document
             document.getElementById('loginBtn');
 
         const originalText =
-            btn.innerHTML;
+            snapshotMarkup(btn);
 
-        btn.innerHTML =
-            'جاري التحقق...';
+        renderMarkup(btn, 'جاري التحقق...');
 
         btn.disabled = true;
 
         try {
 
             const response =
-                await fetch('/api/login', {
+                await RateMeSession.request('guest', '/api/login', {
                     method: 'POST',
 
                     headers: {
@@ -70,16 +69,6 @@ document
                 return;
             }
 
-            localStorage.setItem(
-                'user',
-                JSON.stringify(data.user)
-            );
-
-            localStorage.setItem(
-                'token',
-                data.token
-            );
-
             window.location.href =
                 '/dashboard';
 
@@ -97,8 +86,7 @@ document
 
         } finally {
 
-            btn.innerHTML =
-                originalText;
+            renderMarkup(btn, originalText);
 
             btn.disabled = false;
         }

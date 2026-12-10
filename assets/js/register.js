@@ -92,10 +92,9 @@ document
                 );
 
             const originalText =
-                btn.innerHTML;
+                snapshotMarkup(btn);
 
-            btn.innerHTML =
-                'جاري إنشاء الحساب...';
+            renderMarkup(btn, 'جاري إنشاء الحساب...');
 
             btn.disabled = true;
 
@@ -105,7 +104,7 @@ document
             try {
 
                 const res =
-                    await fetch(
+                    await RateMeSession.request('guest',
                         '/api/register',
                         {
                             method: 'POST',
@@ -150,20 +149,7 @@ document
                 registrationSucceeded =
                     true;
 
-                localStorage.setItem(
-                    'user',
-                    JSON.stringify(
-                        data.user
-                    )
-                );
-
-                localStorage.setItem(
-                    'token',
-                    data.token
-                );
-
-                btn.innerHTML =
-                    'تم إنشاء الحساب';
+                renderMarkup(btn, 'تم إنشاء الحساب');
 
                 showToast(
                     Locale.REGISTER
@@ -194,8 +180,7 @@ document
                 if (
                     !registrationSucceeded
                 ) {
-                    btn.innerHTML =
-                        originalText;
+                    renderMarkup(btn, originalText);
 
                     btn.disabled =
                         false;

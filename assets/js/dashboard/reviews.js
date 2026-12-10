@@ -64,11 +64,11 @@
                     )
                     ?.value || 'newest';
 
-            container.innerHTML = `
+            renderMarkup(container, safeMarkup`
                 <p style="text-align:center">
                     جاري تحميل التقييمات...
                 </p>
-            `;
+            `);
 
             openReviewsModal();
 
@@ -91,7 +91,7 @@
                 error
             );
 
-            container.innerHTML = '';
+            renderMarkup(container, '');
 
             showToast(
                 getMessage(
@@ -115,11 +115,11 @@
             return;
         }
 
-        container.innerHTML = '';
+        renderMarkup(container, '');
 
         if (!reviews.length) {
 
-            container.innerHTML = `
+            renderMarkup(container, safeMarkup`
                 <p style="text-align:center">
                     ${getMessage(
                 'REVIEWS.EMPTY',
@@ -127,7 +127,7 @@
             )
                 }
                 </p>
-            `;
+            `);
 
             return;
         }
@@ -165,13 +165,13 @@
                     ).toLocaleString()
                     : '';
 
-            card.innerHTML = `
+            renderMarkup(card, safeMarkup`
                 <strong>
                     ${customerName}
                 </strong>
 
                 ${branchName
-                    ? `
+                    ? safeMarkup`
                             <div style="margin-top:6px;">
                                 📍 الفرع:
                                 ${branchName}
@@ -196,7 +196,7 @@
                 </div>
 
                 ${comment
-                    ? `
+                    ? safeMarkup`
                             <p style="margin-top:10px;">
                                 ${comment}
                             </p>
@@ -207,7 +207,7 @@
                 <small>
                     ${createdAt}
                 </small>
-            `;
+            `);
 
             container.appendChild(card);
         });
