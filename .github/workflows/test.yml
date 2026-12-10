@@ -1,0 +1,33 @@
+name: Test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: rateme_test
+          POSTGRES_PASSWORD: fixture-only
+          POSTGRES_DB: rateme_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U rateme_test -d rateme_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PUPPETEER_SKIP_DOWNLOAD: 'true'
+      TEST_DATABASE_URL: postgresql://rateme_test:fixture-only@127.0.0.1:5432/rateme_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: echo "CHROME_BIN=$(command -v google-chrome)" >> "$GITHUB_ENV"
+      - run: npm test

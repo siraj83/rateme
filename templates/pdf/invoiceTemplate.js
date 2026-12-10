@@ -13,6 +13,22 @@ const boldFontBase64 = fs
   )
   .toString('base64');
 
+function escapeHtml(value) {
+  const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+  return String(value ?? '').replace(/[&<>"']/g, char => entities[char]);
+}
+
+function invoiceLogo(value) {
+  try {
+    const url = new URL(value);
+    const storage = new URL(process.env.SUPABASE_URL);
+    return url.protocol === 'https:' && url.origin === storage.origin &&
+      !url.username && !url.password && url.pathname.startsWith('/storage/v1/object/public/') ? url.href : '';
+  } catch {
+    return '';
+  }
+}
+
 function formatDate(value) {
   if (!value) return '-';
 
@@ -37,7 +53,7 @@ function generateInvoiceTemplate({
 }) {
   const platformName = settings?.platform_name || 'Rate Me';
   const platformNameAr = settings?.platform_name_ar || 'قيمني';
-  const platformLogo = settings?.logo_url || '';
+  const platformLogo = invoiceLogo(settings?.logo_url);
   const website = settings?.website || 'www.rateme.ly';
   const phone = settings?.phone || '0912345678';
   const address = settings?.address || 'طرابلس - ليبيا';
@@ -48,7 +64,6 @@ function generateInvoiceTemplate({
   const amount = Number(inv.price || 0).toFixed(2);
   const paymentStatus =
     inv.payment_status === 'paid' ? 'مدفوع' : 'بانتظار الدفع';
-  console.log('Invoice logo URL:', platformLogo);
 
   return `
 <!DOCTYPE html>
@@ -429,29 +444,29 @@ function generateInvoiceTemplate({
     <div class="top">
       <div class="brand">
         ${platformLogo ? `<img
-        src="${platformLogo}"
+        src="${escapeHtml(platformLogo)}"
         crossorigin="anonymous"
-        alt="${platformName}"
+        alt="${escapeHtml(platformName)}"
       />` : ''}
-        <div class="brand-name">${platformName}</div>
-        <div class="brand-ar">${platformNameAr}</div>
+        <div class="brand-name">${escapeHtml(platformName)}</div>
+        <div class="brand-ar">${escapeHtml(platformNameAr)}</div>
         <div class="brand-sub">منصة تقييم المطاعم</div>
       </div>
 
       <div class="invoice-title">
         <h1>فاتورة اشتراك</h1>
         <div class="label">رقم الفاتورة</div>
-        <div class="invoice-no">${invoiceNo}</div>
+        <div class="invoice-no">${escapeHtml(invoiceNo)}</div>
       </div>
 
       <div class="badge-wrap">
         <div class="badge">
           ${platformLogo ? `<img
-          src="${platformLogo}"
+          src="${escapeHtml(platformLogo)}"
           crossorigin="anonymous"
-          alt="${platformName}"
+          alt="${escapeHtml(platformName)}"
         />` :
-      `<span>${platformName}</span>`}
+      `<span>${escapeHtml(platformName)}</span>`}
         </div>
         <div class="ribbon"></div>
       </div>
@@ -466,11 +481,11 @@ function generateInvoiceTemplate({
         <h2>بيانات العميل</h2>
         <div class="row">
           <div class="key">اسم المطعم:</div>
-          <div class="val">${inv.restaurant_name || '-'}</div>
+          <div class="val">${escapeHtml(inv.restaurant_name || '-')}</div>
         </div>
         <div class="row">
           <div class="key">رقم الهاتف:</div>
-          <div class="val">${inv.user_phone || inv.restaurant_phone || '-'}</div>
+          <div class="val">${escapeHtml(inv.user_phone || inv.restaurant_phone || '-')}</div>
         </div>
       </div>
 
@@ -478,7 +493,7 @@ function generateInvoiceTemplate({
         <h2>تفاصيل الاشتراك</h2>
         <div class="row">
           <div class="key">الباقة:</div>
-          <div class="val">${inv.plan_name || '-'}</div>
+          <div class="val">${escapeHtml(inv.plan_name || '-')}</div>
         </div>
         <div class="row">
           <div class="key">بداية الاشتراك:</div>
@@ -494,7 +509,7 @@ function generateInvoiceTemplate({
         </div>
         <div class="row">
           <div class="key">مرجع الدفع:</div>
-          <div class="val">${inv.payment_reference || '-'}</div>
+          <div class="val">${escapeHtml(inv.payment_reference || '-')}</div>
         </div>
       </div>
     </div>
@@ -512,10 +527,10 @@ function generateInvoiceTemplate({
       <tbody>
         <tr>
           <td>1</td>
-          <td>اشتراك سنوي في باقة ${inv.plan_name || '-'}</td>
+          <td>اشتراك سنوي في باقة ${escapeHtml(inv.plan_name || '-')}</td>
           <td>سنة واحدة</td>
-          <td>${amount} ${currency}</td>
-          <td>${amount} ${currency}</td>
+          <td>${escapeHtml(amount)} ${escapeHtml(currency)}</td>
+          <td>${escapeHtml(amount)} ${escapeHtml(currency)}</td>
         </tr>
       </tbody>
     </table>
@@ -524,16 +539,16 @@ function generateInvoiceTemplate({
       <div>
         <div class="total-box">
           <div class="total-title">الإجمالي الكلي</div>
-          <div class="total-amount">${amount} ${currency}</div>
+          <div class="total-amount">${escapeHtml(amount)} ${escapeHtml(currency)}</div>
         </div>
       </div>
 
       <div class="notes">
         <h3>ملاحظات</h3>
-        <div>${invoiceFooter}</div>
+        <div>${escapeHtml(invoiceFooter)}</div>
         <div style="margin-top:12px;">
           حالة الدفع الحالية:
-          <span class="paid">${paymentStatus}</span>
+          <span class="paid">${escapeHtml(paymentStatus)}</span>
         </div>
       </div>
     </div>
@@ -542,9 +557,9 @@ function generateInvoiceTemplate({
       <div class="stamp-area">
         <div class="stamp-circle">
           ${platformLogo ? `<img
-          src="${platformLogo}"
+          src="${escapeHtml(platformLogo)}"
           crossorigin="anonymous"
-          alt="${platformName}"
+          alt="${escapeHtml(platformName)}"
         />` : platformName}
         </div>
         <div class="stamp-text">ختم المنصة</div>
@@ -561,11 +576,11 @@ function generateInvoiceTemplate({
     <div class="footer">
       <div class="footer-item">
         <strong>هذه الفاتورة معتمدة</strong><br>
-        وصادرة إلكترونياً من منصة ${platformName}
+        وصادرة إلكترونياً من منصة ${escapeHtml(platformName)}
       </div>
-      <div class="footer-item">${website}</div>
-      <div class="footer-item">${phone}</div>
-      <div class="footer-item">${address}</div>
+      <div class="footer-item">${escapeHtml(website)}</div>
+      <div class="footer-item">${escapeHtml(phone)}</div>
+      <div class="footer-item">${escapeHtml(address)}</div>
     </div>
 
   </div>

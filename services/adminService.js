@@ -57,9 +57,9 @@ async function getRestaurants() {
     COALESCE(p.display_name, p.name) AS plan_name,
     p.price,
 
-    COUNT(DISTINCT pr.id) AS products_count,
-    COUNT(DISTINCT b.id) AS branches_count,
-    COUNT(DISTINCT rv.id) AS reviews_count
+    COALESCE(pr.count, 0) AS products_count,
+    COALESCE(b.count, 0) AS branches_count,
+    COALESCE(rv.count, 0) AS reviews_count
 
   FROM restaurants r
 
@@ -72,20 +72,19 @@ async function getRestaurants() {
   LEFT JOIN plans p
     ON p.id = s.plan_id
 
-  LEFT JOIN products pr
-    ON pr.restaurant_id = r.id
+  LEFT JOIN (
+    SELECT restaurant_id, COUNT(*) AS count FROM products GROUP BY restaurant_id
+  ) pr ON pr.restaurant_id = r.id
 
-  LEFT JOIN branches b
-    ON b.restaurant_id = r.id
+  LEFT JOIN (
+    SELECT restaurant_id, COUNT(*) AS count FROM branches GROUP BY restaurant_id
+  ) b ON b.restaurant_id = r.id
 
-  LEFT JOIN reviews rv
-    ON rv.product_id = pr.id
-
-  GROUP BY
-    r.id,
-    u.phone,
-    s.id,
-    p.id
+  LEFT JOIN (
+    SELECT p.restaurant_id, COUNT(*) AS count
+    FROM reviews v JOIN products p ON p.id = v.product_id
+    GROUP BY p.restaurant_id
+  ) rv ON rv.restaurant_id = r.id
 
   ORDER BY r.created_at DESC
 `);
@@ -190,73 +189,141 @@ async function updatePlan(planId, data) {
     return plan;
 }
 
-async function updateSubscription(subscriptionId, data, adminId) {
-    const oldResult = await db.query(
-        `
-    SELECT *
-    FROM subscriptions
-    WHERE id = $1
-    `,
-        [subscriptionId]
-    );
+function subscriptionError(status, message) {
+    return Object.assign(new Error(message), { status });
+}
 
-    if (oldResult.rows.length === 0) {
-        return null;
+const administrativePaymentTransitions = {
+    pending: ['pending', 'failed'],
+    failed: ['failed', 'pending'],
+    paid: ['paid', 'refunded'],
+    refunded: ['refunded']
+};
+
+function validateNonPaymentUpdate(old, status, paymentStatus) {
+    const nextStatus = status ?? old.status;
+    const previousPayment = old.payment_status ?? 'pending';
+    const nextPayment = paymentStatus ?? previousPayment;
+    const activates = ['active', 'trial'].includes(nextStatus) && nextStatus !== old.status;
+    const changesPayment = nextPayment !== previousPayment;
+    const invalidPaymentTransition = changesPayment &&
+        !administrativePaymentTransitions[previousPayment]?.includes(nextPayment);
+    const leavesAccessAfterReversal = ['active', 'trial'].includes(nextStatus) &&
+        ['failed', 'refunded'].includes(nextPayment);
+    const changesLegacyPayment = nextStatus === 'active' && old.status === 'active' && changesPayment;
+    if (activates || invalidPaymentTransition || leavesAccessAfterReversal || changesLegacyPayment) {
+        throw subscriptionError(409, 'استخدم عملية الدفع للتفعيل، وعلّق الاشتراك أو أنهه عند عكس الدفع.');
+    }
+}
+
+async function updateSubscription(subscriptionId, data, adminId, pool = db) {
+    const { action, status, payment_status: paymentStatus, plan_id: planId, ends_at: endsAt } = data;
+    const reference = typeof data.payment_reference === 'string' ? data.payment_reference.trim() : '';
+    if (action !== undefined && (!['confirm', 'renew'].includes(action) || !reference || reference.length > 120)) {
+        throw subscriptionError(400, 'اختر عملية دفع وأدخل مرجعًا صالحًا.');
+    }
+    if ((status && !['active', 'trial', 'pending', 'expired', 'suspended'].includes(status)) ||
+        (paymentStatus && !['pending', 'paid', 'failed', 'refunded'].includes(paymentStatus))) {
+        throw subscriptionError(400, 'حالة الاشتراك أو الدفع غير صالحة.');
     }
 
-    const oldSubscription = oldResult.rows[0];
-
-    const {
-        status,
-        payment_status,
-        payment_reference,
-        plan_id,
-        ends_at
-    } = data;
-
-    const result = await db.query(
-        `
-    UPDATE subscriptions
-    SET
-      status = COALESCE($1, status),
-      payment_status = COALESCE($2, payment_status),
-      payment_reference = COALESCE($3, payment_reference),
-      plan_id = COALESCE($4, plan_id),
-      ends_at = COALESCE($5::date, ends_at)
-    WHERE id = $6
-    RETURNING *
-    `,
-        [
-            status || null,
-            payment_status || null,
-            payment_reference || null,
-            plan_id || null,
-            ends_at || null,
-            subscriptionId
-        ]
-    );
-
-    const newSubscription = result.rows[0];
-
-    const changes = buildSubscriptionChanges(
-        oldSubscription,
-        newSubscription
-    );
-
-    await logActivity({
-
-        adminId,
-        restaurantId: newSubscription.restaurant_id,
-        action: 'subscription_updated',
-        oldValue: oldSubscription,
-        newValue: {
-            subscription: newSubscription,
-            changes
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const { rows: [locked] } = await client.query(
+            "SELECT *, to_char(ends_at, 'YYYY-MM-DD') AS ends_at_date FROM subscriptions WHERE id = $1 FOR UPDATE", [subscriptionId]
+        );
+        if (!locked) {
+            await client.query('ROLLBACK');
+            return null;
         }
 
-    });
+        const { ends_at_date: oldEndDate, ...old } = locked;
+        let updated;
+        if (action) {
+            const targetPlan = planId || old.plan_id;
+            if (!targetPlan) throw subscriptionError(400, 'اختر باقة للاشتراك.');
+            const claim = await client.query(
+                `INSERT INTO subscription_payment_operations (payment_reference, subscription_id, action, plan_id)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (payment_reference) DO NOTHING RETURNING payment_reference`,
+                [reference, subscriptionId, action, targetPlan]
+            );
+            if (!claim.rowCount) {
+                const { rows: [operation] } = await client.query(
+                    'SELECT subscription_id, action, plan_id FROM subscription_payment_operations WHERE payment_reference = $1',
+                    [reference]
+                );
+                if (operation.subscription_id !== old.id || operation.action !== action || operation.plan_id !== targetPlan) {
+                    throw subscriptionError(409, 'مرجع الدفع مستخدم في عملية أخرى.');
+                }
+                await client.query('COMMIT');
+                return old;
+            }
 
-    return newSubscription;
+            const legacy = await client.query(
+                "SELECT 1 FROM subscriptions WHERE payment_reference = $1 AND payment_status = 'paid' LIMIT 1",
+                [reference]
+            );
+            if (legacy.rowCount) throw subscriptionError(409, 'مرجع الدفع مرتبط بدفعة مؤكدة.');
+            const mayConfirm = ['pending', 'trial', 'active', 'expired', 'suspended'].includes(old.status) &&
+                old.payment_status !== 'paid';
+            const mayRenew = ['active', 'expired'].includes(old.status) && old.payment_status === 'paid';
+            if (action === 'confirm' ? !mayConfirm : !mayRenew) {
+                throw subscriptionError(409, 'عملية الدفع لا تتوافق مع حالة الاشتراك.');
+            }
+
+            // Existing Rate Me plans use an annual term.
+            const result = await client.query(
+                `UPDATE subscriptions
+                 SET status = 'active', payment_status = 'paid', payment_reference = $1,
+                     plan_id = $2,
+                     starts_at = CASE WHEN $3 = 'renew' AND ends_at > LOCALTIMESTAMP
+                                      THEN starts_at ELSE LOCALTIMESTAMP END,
+                     ends_at = (CASE WHEN $3 = 'renew'
+                                    THEN GREATEST(ends_at, LOCALTIMESTAMP)
+                                    ELSE LOCALTIMESTAMP END) + INTERVAL '1 year'
+                 WHERE id = $4 RETURNING *`,
+                [reference, targetPlan, action, subscriptionId]
+            );
+            updated = result.rows[0];
+        } else {
+            validateNonPaymentUpdate(old, status, paymentStatus);
+            if (['active', 'trial'].includes(old.status)) {
+                const changesEnd = endsAt && endsAt !== oldEndDate;
+                if (changesEnd || (planId && planId !== old.plan_id)) {
+                    throw subscriptionError(409, 'استخدم عملية دفع لتغيير مدة الاشتراك الساري أو باقته.');
+                }
+            }
+            const result = await client.query(
+                `UPDATE subscriptions SET status = COALESCE($1, status),
+                     payment_status = COALESCE($2, payment_status), plan_id = COALESCE($3, plan_id),
+                     ends_at = CASE WHEN $4::date IS DISTINCT FROM ends_at::date
+                                    THEN COALESCE($4::date, ends_at) ELSE ends_at END
+                 WHERE id = $5 RETURNING *`,
+                [status || null, paymentStatus || null, planId || null, endsAt || null, subscriptionId]
+            );
+            updated = result.rows[0];
+        }
+
+        const changes = buildSubscriptionChanges(old, updated);
+        if (action || changes.length) {
+            await logActivity({
+                adminId,
+                restaurantId: updated.restaurant_id,
+                action: 'subscription_updated',
+                oldValue: old,
+                newValue: { subscription: updated, changes, payment_action: action }
+            }, client);
+        }
+        await client.query('COMMIT');
+        return updated;
+    } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+    } finally {
+        client.release();
+    }
 }
 
 async function getRestaurantActivityLogs(restaurantId) {
@@ -284,8 +351,8 @@ async function logActivity({
     action,
     oldValue = null,
     newValue = null
-}) {
-    await db.query(
+}, client = db) {
+    await client.query(
         `
     INSERT INTO platform_activity_logs
     (

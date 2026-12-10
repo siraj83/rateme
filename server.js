@@ -1,9 +1,10 @@
+const { randomUUID } = require('node:crypto');
+const { isUuid, submitReview } = require('./services/reviewService');
 const express = require('express');
 const { rateLimit } = require('express-rate-limit');
 const cors = require('cors');
-const jwt = require('jsonwebtoken');
+const sessions = require('./services/sessionService');
 const db = require('./db');
-const sharp = require('sharp');
 const bcrypt = require('bcryptjs');
 const WebSocket = require('ws');
 const multer = require('multer');
@@ -25,6 +26,13 @@ function createSlug(value) {
         .replace(/[^\p{L}\p{N}]+/gu, '-')
         .replace(/^-+|-+$/g, '');
 }
+
+app.use((_req, res, next) => {
+    res.set('Content-Security-Policy',
+        "script-src 'self' https://cdn.jsdelivr.net https://unpkg.com; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'");
+    res.set('X-Content-Type-Options', 'nosniff');
+    next();
+});
 
 app.get('/', (req, res) => {
     res.sendFile(path.join(__dirname, 'views', 'landing', 'landing.html'));
@@ -56,7 +64,15 @@ app.get('/review', (req, res) => {
 
 app.get('/health', async (req, res) => {
     try {
-        await db.query('SELECT 1');
+        const result = await db.withContext({ scope: 'readiness' },
+            () => db.query(`SELECT rateme_access.ready()
+                AND row_security_active('rateme_access.sessions')
+                AND has_table_privilege('rateme_access.sessions','SELECT')
+                AND has_table_privilege('rateme_access.sessions','INSERT')
+                AND has_table_privilege('rateme_access.sessions','DELETE') AS ready`));
+        if (result.rows[0]?.ready !== true || !(await sessions.readiness())) {
+            throw new Error('Database authorization unavailable');
+        }
 
         res.status(200).json({
             success: true,
@@ -180,9 +196,11 @@ const supabase = createClient(
     }
 );
 
-app.use(cors());
+const allowedCorsOrigins = new Set((process.env.CORS_ORIGINS || '').split(',').map(origin => origin.trim()).filter(Boolean));
+app.use(cors({ origin: (origin, callback) => callback(null, allowedCorsOrigins.has(origin)) }));
 app.use(express.json());
-app.use(express.static(__dirname));
+app.disable('x-powered-by');
+app.use('/assets', express.static(path.join(__dirname, 'assets')));
 
 
 const adminLoginLimiter = rateLimit({
@@ -223,70 +241,66 @@ const registerLimiter = rateLimit({
     }
 });
 
-function authenticate(req, res, next) {
-    const authHeader = req.headers.authorization;
+const safeMethods = new Set(['GET', 'HEAD', 'OPTIONS']);
 
-    if (!authHeader) {
-        return res.status(401).json({
-            success: false,
-            message: 'No token provided'
-        });
-    }
-
-    const token = authHeader.split(' ')[1];
-
-    try {
-        const decoded = jwt.verify(
-            token,
-            process.env.JWT_SECRET
-        );
-
-        req.user = decoded;
-
-        next();
-
-    } catch (error) {
-        return res.status(401).json({
-            success: false,
-            message: 'Invalid token'
-        });
-    }
-}
-
-function authenticateAdmin(req, res, next) {
-    const authHeader = req.headers.authorization;
-
-    if (!authHeader) {
-        return res.status(401).json({
-            success: false,
-            message: 'No token provided'
-        });
-    }
-
-    const token = authHeader.split(' ')[1];
-
-    try {
-        const decoded = jwt.verify(token, process.env.JWT_SECRET);
-
-        if (!decoded.admin_id) {
-            return res.status(403).json({
-                success: false,
-                message: 'Not admin'
-            });
+function authenticateKind(kind) {
+    return async (req, res, next) => {
+        try {
+            const decoded = await sessions.read(req, kind);
+            if (!decoded) return res.status(401).json({ success: false, message: 'انتهت صلاحية الجلسة.' });
+            const proceed = () => {
+                if (kind === 'restaurant') {
+                    req.user = decoded;
+                    return db.withContext({ scope: 'tenant', tenant: decoded.restaurant_id }, next);
+                }
+                req.admin = decoded;
+                const path = req.route.path;
+                const context = { scope: 'admin_read', actor: decoded.admin_id };
+                if (req.method === 'PUT' && path === '/api/admin/subscriptions/:id') {
+                    if (!isUuid(req.params.id)) return res.status(400).json({ success: false });
+                    context.scope = 'payment';
+                    context.target = req.params.id;
+                    context.payment = typeof req.body?.payment_reference === 'string' ? req.body.payment_reference.trim() : '';
+                } else if (path.endsWith('/activity')) {
+                    context.scope = 'activity';
+                    context.tenant = isUuid(req.params.id) ? req.params.id : '';
+                } else if (req.method === 'PUT' && path === '/api/admin/plans/:id') {
+                    context.scope = 'plan_write';
+                    context.target = isUuid(req.params.id) ? req.params.id : '';
+                } else if (req.method === 'PUT' && path === '/api/admin/platform-settings') {
+                    context.scope = 'settings_write';
+                }
+                db.withContext(context, next);
+            };
+            if (safeMethods.has(req.method)) return proceed();
+            sessions.protect(kind)(req, res, proceed);
+        } catch (error) {
+            console.error('Session lookup failed:', error.code);
+            res.status(503).json({ success: false, message: 'تعذّر التحقق من الجلسة.' });
         }
-
-        req.admin = decoded;
-        next();
-
-    } catch (error) {
-        return res.status(401).json({
-            success: false,
-            message: 'Invalid token'
-        });
-    }
+    };
 }
 
-app.get('/api/platform-branding', async (req, res) => {
+const authenticate = authenticateKind('restaurant');
+const authenticateAdmin = authenticateKind('admin');
+app.get('/api/session/csrf/:kind', sessions.csrf);
+app.get('/api/session/restaurant', authenticate, (req, res) =>
+    res.set('Cache-Control', 'no-store').json({ success: true, user: req.user }));
+app.get('/api/session/admin', authenticateAdmin, (req, res) =>
+    res.set('Cache-Control', 'no-store').json({ success: true, admin: req.admin }));
+for (const kind of ['restaurant', 'admin']) {
+    app.post(`/api/session/${kind}/logout`, sessions.protect(kind), async (req, res) => {
+        try {
+            await sessions.revoke(req, res, kind);
+            res.status(204).end();
+        } catch (error) {
+            console.error('Session revoke failed:', error.code);
+            res.sendStatus(503);
+        }
+    });
+}
+
+app.get('/api/platform-branding', (_req, _res, next) => db.withContext({ scope: 'branding' }, next), async (req, res) => {
     try {
         const settings =
             await platformSettingsService.getSettings();
@@ -323,18 +337,12 @@ app.get('/api/platform-branding', async (req, res) => {
 });
 
 // Admin
-app.post('/api/admin/login', adminLoginLimiter, async (req, res) => {
+app.post('/api/admin/login', adminLoginLimiter, sessions.protect('guest'), async (req, res) => {
     try {
         const { username, password } = req.body;
 
-        const result = await db.query(
-            `
-            SELECT *
-            FROM platform_admins
-            WHERE username = $1
-            `,
-            [username]
-        );
+        const result = await db.withContext({ scope: 'admin_login', username },
+            () => db.query('SELECT * FROM rateme_access.admin_credentials()'));
 
         if (result.rows.length === 0) {
             return res.status(401).json({
@@ -357,31 +365,16 @@ app.post('/api/admin/login', adminLoginLimiter, async (req, res) => {
             });
         }
 
-        const token = jwt.sign(
-            {
-                admin_id: admin.id,
-                username: admin.username
-            },
-            process.env.JWT_SECRET,
-            {
-                expiresIn: '7d'
-            }
-        );
 
-        res.json({
-            success: true,
-            token,
-            admin: {
-                id: admin.id,
-                username: admin.username
-            }
-        });
+        const identity = { admin_id: admin.id, id: admin.id, username: admin.username };
+        await sessions.issue(req, res, 'admin', identity);
+        res.json({ success: true, admin: { id: admin.id, username: admin.username } });
 
     } catch (error) {
         console.error(error);
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -399,7 +392,7 @@ app.get('/api/admin/dashboard', authenticateAdmin, async (req, res) => {
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -417,7 +410,7 @@ app.get('/api/admin/restaurants', authenticateAdmin, async (req, res) => {
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -435,7 +428,7 @@ app.get('/api/admin/plans', authenticateAdmin, async (req, res) => {
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -462,31 +455,18 @@ app.put('/api/admin/subscriptions/:id', authenticateAdmin, async (req, res) => {
         });
 
     } catch (error) {
-        res.status(500).json({
-            success: false,
-            error: error.message
-        });
+        if (error.status) return res.status(error.status).json({ success: false, message: error.message });
+        console.error('Subscription update failed:', error.code);
+        res.status(500).json({ success: false, message: 'تعذّر تحديث الاشتراك.' });
     }
 });
 
-app.post('/api/login', restaurantLoginLimiter, async (req, res) => {
+app.post('/api/login', restaurantLoginLimiter, sessions.protect('guest'), async (req, res) => {
     try {
         const { phone, password } = req.body;
 
-        const result = await db.query(
-            `
-            SELECT
-                u.*,
-                r.name AS restaurant_name,
-                r.slug,
-                r.logo_url
-            FROM users u
-            JOIN restaurants r
-                ON r.id = u.restaurant_id
-            WHERE u.phone = $1
-            `,
-            [phone]
-        );
+        const result = await db.withContext({ scope: 'restaurant_login', phone },
+            () => db.query('SELECT * FROM rateme_access.restaurant_credentials()'));
 
         if (result.rows.length === 0) {
             return res.status(401).json({
@@ -496,10 +476,6 @@ app.post('/api/login', restaurantLoginLimiter, async (req, res) => {
         }
 
         const user = result.rows[0];
-
-        const subscription = await subscriptionService.getCurrentSubscription(
-            user.restaurant_id
-        );
 
         // Bcrypt-only password verification
         const passwordValid =
@@ -517,21 +493,11 @@ app.post('/api/login', restaurantLoginLimiter, async (req, res) => {
             });
         }
 
-        const token = jwt.sign(
-            {
-                user_id: user.id,
-                restaurant_id: user.restaurant_id
-            },
-            process.env.JWT_SECRET,
-            {
-                expiresIn: '7d'
-            }
-        );
+        const subscription = await db.withContext({ scope: 'tenant', tenant: user.restaurant_id },
+            () => subscriptionService.getLatestSubscription(user.restaurant_id));
 
-        res.json({
-            success: true,
-            token,
-            user: {
+
+        const identity = {
                 id: user.id,
                 phone: user.phone,
                 email: user.email,
@@ -540,49 +506,19 @@ app.post('/api/login', restaurantLoginLimiter, async (req, res) => {
                 slug: user.slug,
                 logo_url: user.logo_url,
                 plan_name: subscription?.plan_name || 'غير محددة'
-            }
-        });
+        };
+        await sessions.issue(req, res, 'restaurant', { ...identity, user_id: user.id });
+        res.json({ success: true, user: identity });
 
     } catch (error) {
         console.error(error);
 
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
-
-// Current Subscription
-async function getCurrentSubscription(restaurantId) {
-
-    const result = await db.query(
-        `
-        SELECT
-            s.*,
-            p.display_name AS plan_name,
-            p.price,
-            p.max_products,
-            p.max_reviews,
-            p.max_branches
-        FROM subscriptions s
-        JOIN plans p
-            ON p.id = s.plan_id
-        WHERE
-            s.restaurant_id = $1
-            AND s.status = 'active'
-        ORDER BY s.created_at DESC
-        LIMIT 1
-        `,
-        [restaurantId]
-    );
-
-    if (result.rows.length === 0) {
-        return null;
-    }
-
-    return result.rows[0];
-}
 
 app.get('/api/subscription', authenticate, async (req, res) => {
     try {
@@ -608,37 +544,43 @@ app.get('/api/subscription', authenticate, async (req, res) => {
 
         return res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
 
 // Delete Old Image if Changeed
-async function deleteImageFromStorage(imageUrl) {
+async function deleteImageFromStorage(imageUrl, restaurantId) {
     if (!imageUrl) return;
-
     try {
         const bucket = process.env.SUPABASE_BUCKET;
-        const marker = `/storage/v1/object/public/${bucket}/`;
-
-        const index = imageUrl.indexOf(marker);
-
-        if (index === -1) return;
-
-        const filePath = imageUrl.substring(index + marker.length);
-
-        await supabase.storage
-            .from(bucket)
-            .remove([filePath]);
-
-        console.log('Deleted old image:', filePath);
-
-    } catch (error) {
-        console.error('Delete image error:', error.message);
+        const url = new URL(imageUrl);
+        const storage = new URL(process.env.SUPABASE_URL);
+        const prefix = `/storage/v1/object/public/${bucket}/${restaurantId}/products/`;
+        if (!bucket || storage.protocol !== 'https:' || url.origin !== storage.origin || !url.pathname.startsWith(prefix)) return;
+        const name = url.pathname.slice(prefix.length);
+        if (!/^[a-z0-9-]+\.webp$/i.test(name)) return;
+        const { error } = await supabase.storage.from(bucket).remove([`${restaurantId}/products/${name}`]);
+        if (error) console.warn('Image removal failed:', error.statusCode);
+    } catch {
+        console.warn('Image removal could not validate the stored URL');
     }
 }
 
 // Add Products
+async function requireActiveSubscription(req, res, next) {
+    try {
+        const subscription = await subscriptionService.getCurrentSubscription(req.user.restaurant_id);
+        if (!subscription) {
+            return res.status(403).json({ success: false, message: 'يلزم اشتراك سارٍ.' });
+        }
+        next();
+    } catch (error) {
+        console.error('Subscription lookup failed:', error.code);
+        res.status(500).json({ success: false, message: 'تعذّر التحقق من الاشتراك.' });
+    }
+}
+
 app.post('/api/products', authenticate, async (req, res) => {
     try {
         const {
@@ -699,7 +641,7 @@ app.post('/api/products', authenticate, async (req, res) => {
 
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -740,12 +682,12 @@ app.get('/api/products', authenticate, async (req, res) => {
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
 
-app.put('/api/products/:id', authenticate, async (req, res) => {
+app.put('/api/products/:id', authenticate, requireActiveSubscription, async (req, res) => {
     try {
         const {
             name,
@@ -805,7 +747,7 @@ app.put('/api/products/:id', authenticate, async (req, res) => {
             image_url &&
             oldProduct.rows[0].image_url !== image_url
         ) {
-            await deleteImageFromStorage(oldProduct.rows[0].image_url);
+            await deleteImageFromStorage(oldProduct.rows[0].image_url, req.user.restaurant_id);
         }
 
         res.json({
@@ -817,18 +759,18 @@ app.put('/api/products/:id', authenticate, async (req, res) => {
         console.error(error);
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
 
-app.delete('/api/products/:id', authenticate, async (req, res) => {
+app.delete('/api/products/:id', authenticate, requireActiveSubscription, async (req, res) => {
     try {
         const result = await db.query(
             `
             DELETE FROM products
             WHERE id = $1 AND restaurant_id = $2
-            RETURNING *
+            RETURNING image_url
             `,
             [
                 req.params.id,
@@ -843,6 +785,7 @@ app.delete('/api/products/:id', authenticate, async (req, res) => {
             });
         }
 
+        await deleteImageFromStorage(result.rows[0].image_url, req.user.restaurant_id);
         res.json({
             success: true
         });
@@ -851,7 +794,7 @@ app.delete('/api/products/:id', authenticate, async (req, res) => {
         console.error(error);
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -892,7 +835,7 @@ app.get('/api/restaurant/me', authenticate, async (req, res) => {
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -947,7 +890,7 @@ app.put('/api/restaurant/me', authenticate, async (req, res) => {
             logo_url &&
             oldRestaurant.rows[0].logo_url !== logo_url
         ) {
-            await deleteImageFromStorage(oldRestaurant.rows[0].logo_url);
+            await deleteImageFromStorage(oldRestaurant.rows[0].logo_url, req.user.restaurant_id);
         }
 
         res.json({
@@ -958,72 +901,56 @@ app.put('/api/restaurant/me', authenticate, async (req, res) => {
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
 
 // add review
-app.post('/api/products/:id/reviews', async (req, res) => {
+const reviewLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 60,
+    keyGenerator: req => req.body.device_token.toLowerCase(),
+    standardHeaders: 'draft-8',
+    legacyHeaders: false
+});
+
+function requireReviewBrowser(req, res, next) {
+    if (!isUuid(req.body?.device_token)) {
+        return res.status(400).json({ success: false, message: 'معرّف المتصفح غير صالح.' });
+    }
+    next();
+}
+
+app.post('/api/products/:id/reviews', requireReviewBrowser, reviewLimiter, async (req, res) => {
     try {
-        const {
-            taste_rating,
-            presentation_rating,
-            price_rating,
-            comment,
-            customer_name,
-            visit_date,
-            branch_id
-        } = req.body;
-
-        const avgRating =
-            (Number(taste_rating) + Number(presentation_rating) + Number(price_rating)) / 3;
-
-        const result = await db.query(
-            `
-            INSERT INTO reviews
-            (
-                product_id,
-                rating,
-                taste_rating,
-                presentation_rating,
-                price_rating,
-                comment,
-                customer_name,
-                visit_date,
-                branch_id
-            )
-            VALUES
-            ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-            RETURNING *
-            `,
-            [
-                req.params.id,
-                Math.round(avgRating),
-                taste_rating,
-                presentation_rating,
-                price_rating,
-                comment,
-                customer_name,
-                visit_date || null,
-                branch_id || null
-            ]
-        );
-
-        res.json({
-            success: true,
-            review: result.rows[0]
-        });
-
+        const outcome = await db.withContext({
+            scope: 'review',
+            product: isUuid(req.params.id) ? req.params.id : '',
+            branch: isUuid(req.body?.branch_id) ? req.body.branch_id : '',
+            request: isUuid(req.body?.idempotency_key) ? req.body.idempotency_key : ''
+        }, () => submitReview(db, req.params.id, req.body));
+        if (outcome === 'created' || outcome === 'replayed') {
+            return res.json({ success: true });
+        }
+        const failures = {
+            invalid: [400, 'بيانات التقييم غير صالحة.'],
+            unavailable: [404, 'المنتج أو الفرع غير متاح للتقييم.'],
+            conflict: [409, 'أُرسل تقييم لهذا المنتج اليوم أو استُخدم معرّف الطلب سابقًا.']
+        };
+        const [status, message] = failures[outcome];
+        res.status(status).json({ success: false, message });
     } catch (error) {
-        res.status(500).json({
-            success: false,
-            error: error.message
-        });
+        if (['22007', '22008'].includes(error.code)) {
+            return res.status(400).json({ success: false, message: 'تاريخ الزيارة غير صالح.' });
+        }
+        console.error('Review submission failed:', error.code);
+        res.status(500).json({ success: false, message: 'تعذّر إرسال التقييم.' });
     }
 });
 // averge review
-app.get('/api/products/:id/rating-summary', async (req, res) => {
+app.get('/api/products/:id/rating-summary',
+    (req, _res, next) => db.withContext({ scope: 'rating', product: isUuid(req.params.id) ? req.params.id : '' }, next), async (req, res) => {
     try {
         const result = await db.query(
             `
@@ -1047,13 +974,14 @@ app.get('/api/products/:id/rating-summary', async (req, res) => {
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
 
 // public restaurant
-app.get('/api/public/restaurant/:slug', async (req, res) => {
+app.get('/api/public/restaurant/:slug',
+    (req, _res, next) => db.withContext({ scope: 'public_slug', slug: req.params.slug }, next), async (req, res) => {
     try {
         const restaurantResult = await db.query(
             `
@@ -1164,7 +1092,7 @@ app.get('/api/public/restaurant/:slug', async (req, res) => {
 
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -1325,7 +1253,7 @@ app.get('/api/dashboard/stats', authenticate, async (req, res) => {
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -1362,17 +1290,15 @@ app.get('/api/dashboard/branch-stats', authenticate, async (req, res) => {
         console.error(error);
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
 
 // Upload Image
-app.post('/api/upload-image', authenticate, handleImageUpload, async (req, res) => {
+app.post('/api/upload-image', authenticate, requireActiveSubscription, handleImageUpload, async (req, res) => {
     try {
-        console.log('Upload request received');
-        console.log('Bucket:', process.env.SUPABASE_BUCKET);
-        console.log('File:', req.file ? req.file.originalname : 'NO FILE');
+        const sharp = require('sharp');
 
         if (!req.file) {
             return res.status(400).json({
@@ -1381,7 +1307,7 @@ app.post('/api/upload-image', authenticate, handleImageUpload, async (req, res) 
             });
         }
 
-        const safeFileName = `${Date.now()}-${Math.round(Math.random() * 1e9)}.webp`;
+        const safeFileName = `${randomUUID()}.webp`;
         const fileName = `${req.user.restaurant_id}/products/${safeFileName}`;
 
 
@@ -1490,22 +1416,23 @@ app.post('/api/upload-image', authenticate, handleImageUpload, async (req, res) 
         }
 
 
-        console.log('Uploading to path:', fileName);
 
-        const { data: uploadData, error } = await supabase.storage
+        const storageUrl = new URL(process.env.SUPABASE_URL);
+        if (storageUrl.protocol !== 'https:') {
+            return res.status(503).json({ success: false, message: 'تخزين الصور غير متاح.' });
+        }
+        const { error } = await supabase.storage
             .from(process.env.SUPABASE_BUCKET)
             .upload(fileName, compressedImage, {
                 contentType: 'image/webp',
                 upsert: false
             });
 
-        console.log('Upload data:', uploadData);
-        console.log('Upload error:', error);
 
         if (error) {
             return res.status(500).json({
                 success: false,
-                error: error.message
+                message: 'تعذّر تنفيذ الطلب.'
             });
         }
 
@@ -1523,13 +1450,17 @@ app.post('/api/upload-image', authenticate, handleImageUpload, async (req, res) 
 
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
 
 // Register
-app.post('/api/register', registerLimiter, async (req, res) => {
+app.post('/api/register', registerLimiter, sessions.protect('guest'), (req, _res, next) => {
+    req.registrationId = randomUUID();
+    db.withContext({ scope: 'register', tenant: req.registrationId,
+        phone: typeof req.body?.phone === 'string' ? req.body.phone : '' }, next);
+}, async (req, res) => {
     const client = await db.connect();
 
     try {
@@ -1595,15 +1526,17 @@ app.post('/api/register', registerLimiter, async (req, res) => {
             `
                 INSERT INTO restaurants
                 (
+                    id,
                     name,
                     slug,
                     phone
                 )
                 VALUES
-                ($1,$2,$3)
+                ($1,$2,$3,$4)
                 RETURNING *
                 `,
             [
+                req.registrationId,
                 restaurant_name,
                 slug,
                 phone
@@ -1655,7 +1588,7 @@ app.post('/api/register', registerLimiter, async (req, res) => {
             )
             VALUES
             ($1,$2,$3,$4,$5)
-            RETURNING *
+            RETURNING id, phone, email
             `,
             [
                 restaurant.id,
@@ -1666,47 +1599,14 @@ app.post('/api/register', registerLimiter, async (req, res) => {
             ]
         );
 
-        await client.query(
-            `
-            INSERT INTO subscriptions
-            (
-                restaurant_id,
-                plan_id,
-                status,
-                payment_status,
-                starts_at,
-                ends_at
-            )
-            VALUES
-            ($1,$2,$3,$4,NOW(),NOW() + INTERVAL '1 year')
-            `,
-            [
-                restaurant.id,
-                selectedPlanResult.rows[0].id,
-                'active',
-                'pending'
-            ]
-        );
+        await subscriptionService.createTrial(client, restaurant.id, selectedPlanResult.rows[0].id);
 
         const user = userResult.rows[0];
 
-        const token = jwt.sign(
-            {
-                user_id: user.id,
-                restaurant_id: restaurant.id
-            },
-            process.env.JWT_SECRET,
-            {
-                expiresIn: '7d'
-            }
-        );
 
         await client.query('COMMIT');
 
-        res.json({
-            success: true,
-            token,
-            user: {
+        const identity = {
                 id: user.id,
                 phone: user.phone,
                 email: user.email,
@@ -1715,8 +1615,9 @@ app.post('/api/register', registerLimiter, async (req, res) => {
                 slug: restaurant.slug,
                 logo_url: restaurant.logo_url,
                 plan_name: selectedPlanResult.rows[0].display_name || selectedPlanResult.rows[0].name
-            }
-        });
+        };
+        await sessions.issue(req, res, 'restaurant', { ...identity, user_id: user.id });
+        res.json({ success: true, user: identity });
 
     } catch (error) {
         await client.query('ROLLBACK');
@@ -1725,7 +1626,7 @@ app.post('/api/register', registerLimiter, async (req, res) => {
 
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
 
     } finally {
@@ -1764,7 +1665,7 @@ app.get('/api/branches', authenticate, async (req, res) => {
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -1826,12 +1727,12 @@ app.post('/api/branches', authenticate, async (req, res) => {
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
 
-app.put('/api/branches/:id', authenticate, async (req, res) => {
+app.put('/api/branches/:id', authenticate, requireActiveSubscription, async (req, res) => {
     try {
         const {
             name,
@@ -1884,12 +1785,12 @@ app.put('/api/branches/:id', authenticate, async (req, res) => {
 
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
 
-app.delete('/api/branches/:id', authenticate, async (req, res) => {
+app.delete('/api/branches/:id', authenticate, requireActiveSubscription, async (req, res) => {
     const client = await db.connect();
 
     try {
@@ -1992,7 +1893,7 @@ app.delete('/api/branches/:id', authenticate, async (req, res) => {
 
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
 
     } finally {
@@ -2092,7 +1993,7 @@ app.get('/api/admin/restaurants/:id/activity', authenticateAdmin, async (req, re
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -2120,7 +2021,7 @@ app.put('/api/admin/plans/:id', authenticateAdmin, async (req, res) => {
         console.error(error);
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -2197,6 +2098,7 @@ app.get('/api/admin/subscriptions/:id/invoice', authenticateAdmin, async (req, r
         });
 
         const page = await browser.newPage();
+        await page.setJavaScriptEnabled(false);
         await page.setContent(html, {
             waitUntil: 'domcontentloaded',
             timeout: 60000
@@ -2248,7 +2150,7 @@ app.get('/api/admin/subscriptions/:id/invoice', authenticateAdmin, async (req, r
         console.error(error);
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -2265,7 +2167,7 @@ app.get('/api/admin/platform-settings', authenticateAdmin, async (req, res) => {
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -2281,15 +2183,17 @@ app.put('/api/admin/platform-settings', authenticateAdmin, async (req, res) => {
         });
 
     } catch (error) {
+        if (error.status) return res.status(error.status).json({ success: false, message: error.message });
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
 
-const PORT = 3000;
+if (require.main === module) {
+    const port = process.env.PORT || 3000;
+    app.listen(port, () => console.log(`Rate Me listening on port ${port}`));
+}
 
-app.listen(PORT, () => {
-    console.log(`✅ Rate Me Server running at http://localhost:${PORT}`);
-});
+module.exports = app;

@@ -71,7 +71,7 @@
         if (
             Number(product.total_reviews || 0) === 0
         ) {
-            return `
+            return safeMarkup`
                 <span class="badge neutral">
                     لا توجد تقييمات
                 </span>
@@ -81,7 +81,7 @@
         if (
             Number(product.avg_rating) >= 4.5
         ) {
-            return `
+            return safeMarkup`
                 <span class="badge good">
                     🏆 ممتاز
                 </span>
@@ -91,14 +91,14 @@
         if (
             Number(product.avg_rating) >= 3.5
         ) {
-            return `
+            return safeMarkup`
                 <span class="badge ok">
                     جيد
                 </span>
             `;
         }
 
-        return `
+        return safeMarkup`
             <span class="badge bad">
                 ⚠ يحتاج تحسين
             </span>
@@ -116,7 +116,7 @@
             return;
         }
 
-        tbody.innerHTML = '';
+        renderMarkup(tbody, '');
 
         allProducts.forEach(product => {
             const row =
@@ -125,7 +125,7 @@
             const performanceBadge =
                 getPerformanceBadge(product);
 
-            row.innerHTML = `
+            renderMarkup(row, safeMarkup`
                 <td>
                     <img
                         src="${product.image ||
@@ -163,12 +163,12 @@
 
                 <td>
                     ${product.is_visible
-                    ? `
+                    ? safeMarkup`
                                 <span class="status-badge visible">
                                     🟢 ظاهر
                                 </span>
                             `
-                    : `
+                    : safeMarkup`
                                 <span class="status-badge hidden">
                                     ⚫ مخفي
                                 </span>
@@ -179,27 +179,27 @@
                 <td class="actions">
                     <button
                         class="edit-btn"
-                        onclick="openEditModal('${product.id}')"
+                        data-action="openEditModal" data-arg="${product.id}"
                     >
                         تعديل
                     </button>
 
                     <button
                         class="delete-btn"
-                        onclick="deleteProduct('${product.id}')"
+                        data-action="deleteProduct" data-arg="${product.id}"
                     >
                         حذف
                     </button>
 
                     <button
                         class="btn"
-                        onclick="showReviews('${product.id}')"
+                        data-action="showReviews" data-arg="${product.id}"
                         style="margin-top:5px;"
                     >
                         التقييمات
                     </button>
                 </td>
-            `;
+            `);
 
             tbody.appendChild(row);
         });
@@ -218,14 +218,14 @@
             return;
         }
 
-        container.innerHTML = '';
+        renderMarkup(container, '');
 
         if (!allProducts.length) {
-            container.innerHTML = `
+            renderMarkup(container, safeMarkup`
                 <div class="mobile-product-card">
                     لا توجد منتجات حالياً
                 </div>
-            `;
+            `);
 
             return;
         }
@@ -240,7 +240,7 @@
             card.className =
                 'mobile-product-card';
 
-            card.innerHTML = `
+            renderMarkup(card, safeMarkup`
                 <div class="mobile-product-top">
 
                     <img
@@ -257,12 +257,12 @@
                         </h3>
 
                         ${product.is_visible
-                    ? `
+                    ? safeMarkup`
                                     <span class="status-badge visible">
                                         ظاهر
                                     </span>
                                 `
-                    : `
+                    : safeMarkup`
                                     <span class="status-badge hidden">
                                         مخفي
                                     </span>
@@ -302,27 +302,27 @@
 
                     <button
                         class="edit-btn"
-                        onclick="openEditModal('${product.id}')"
+                        data-action="openEditModal" data-arg="${product.id}"
                     >
                         تعديل
                     </button>
 
                     <button
                         class="delete-btn"
-                        onclick="deleteProduct('${product.id}')"
+                        data-action="deleteProduct" data-arg="${product.id}"
                     >
                         حذف
                     </button>
 
                     <button
                         class="btn"
-                        onclick="showReviews('${product.id}')"
+                        data-action="showReviews" data-arg="${product.id}"
                     >
                         التقييمات
                     </button>
 
                 </div>
-            `;
+            `);
 
             container.appendChild(card);
         });
@@ -490,7 +490,7 @@
             );
 
         const originalButtonContent =
-            button?.innerHTML;
+            snapshotMarkup(button);
 
         const isEditing =
             Boolean(editingProductId);
@@ -499,10 +499,10 @@
             if (button) {
                 button.disabled = true;
 
-                button.innerHTML = `
+                renderMarkup(button, safeMarkup`
                     <i class="fas fa-spinner fa-spin"></i>
                     جاري الحفظ...
-                `;
+                `);
             }
 
             const uploadedImageUrl =
@@ -599,7 +599,7 @@
             );
 
             showToast(
-                error?.isImageUploadError
+                (error?.isImageUploadError || [400, 403, 409, 422, 429].includes(error?.status)) && error?.message
                     ? error.message
                     : getMessage(
                         'PRODUCTS.SAVE_ERROR',
@@ -611,8 +611,7 @@
         } finally {
             if (button) {
                 button.disabled = false;
-                button.innerHTML =
-                    originalButtonContent;
+                renderMarkup(button, originalButtonContent);
             }
         }
     }
@@ -645,7 +644,7 @@
             async function () {
 
                 const originalContent =
-                    confirmButton.innerHTML;
+                    snapshotMarkup(confirmButton);
 
                 confirmButton.disabled =
                     true;
@@ -692,8 +691,7 @@
                     confirmButton.disabled =
                         false;
 
-                    confirmButton.innerHTML =
-                        originalContent;
+                    renderMarkup(confirmButton, originalContent);
                 }
             };
     }

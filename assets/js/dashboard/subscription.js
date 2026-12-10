@@ -15,6 +15,17 @@
             );
 
             const sub = data.subscription;
+            if (sub.status === 'pending') {
+                updateBranchesVisibility({ canManageMultipleBranches: false, showBranchStats: false });
+                renderMarkup(container, safeMarkup`
+                    <div class="subscription-box">
+                        <div><strong>📦 الباقة المختارة:</strong> ${sub.plan_name || '-'}</div>
+                        <div><strong>⏳ حالة الاشتراك:</strong> بانتظار التفعيل</div>
+                        <p>سيتم تفعيل الباقة بعد اعتماد الدفع من إدارة Rate Me.</p>
+                    </div>
+                `);
+                return;
+            }
 
             const productsLimit =
                 sub.max_products === null
@@ -58,7 +69,7 @@
 
             const branchesRow =
                 showBranchStats
-                    ? `
+                    ? safeMarkup`
                         <div class="subscription-detail-row">
                             <span class="subscription-detail-label">
                                 <i class="fas fa-code-branch"></i>
@@ -86,7 +97,7 @@
                     `
                     : '';
 
-            container.innerHTML = `
+            renderMarkup(container, safeMarkup`
                 <div class="subscription-box">
 
                     <div>
@@ -100,6 +111,11 @@
                     </div>
 
                     ${branchesRow}
+                    ${sub.status === 'expired' ? safeMarkup`
+                        <p class="subscription-expired-message">
+                            انتهت صلاحية اشتراك مطعمك. يرجى التواصل مع إدارة Rate Me للتجديد.
+                        </p>
+                    ` : ''}
 
                     <div>
                         <strong>الحالة:</strong>
@@ -112,7 +128,7 @@
                     </div>
 
                 </div>
-            `;
+            `);
 
         } catch (error) {
 
@@ -125,14 +141,14 @@
                 error
             );
 
-            container.innerHTML = `
+            renderMarkup(container, safeMarkup`
                 <div class="error-message">
                     ${getMessage(
                 'COMMON.LOAD_ERROR',
                 'تعذر تحميل بيانات الاشتراك.'
             )}
                 </div>
-            `;
+            `);
         }
     }
 
@@ -178,6 +194,7 @@
             active: 'نشط',
             trial: 'تجريبي',
             paused: 'موقوف مؤقتًا',
+            suspended: 'معلّق',
             expired: 'منتهي',
             cancelled: 'ملغي',
             pending: 'قيد التفعيل'

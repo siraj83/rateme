@@ -23,7 +23,7 @@ async function loadPlatformBranding() {
 
     if (logo && branding.logo_url) {
       logo.src =
-        branding.logo_url;
+        safeWebUrl(branding.logo_url);
 
       logo.style.display =
         'block';
@@ -51,43 +51,11 @@ window.addEventListener(
   'DOMContentLoaded',
   async () => {
 
-    const userData =
-      localStorage.getItem('user');
-
-    const token =
-      localStorage.getItem('token');
-
-    if (!userData || !token) {
-
-      localStorage.removeItem('user');
-      localStorage.removeItem('token');
-
-      window.location.href =
-        '/login';
-
-      return;
-    }
-
     let user;
-
     try {
-
-      user =
-        JSON.parse(userData);
-
+      ({ user } = await apiRequest('/api/session/restaurant'));
     } catch (error) {
-
-      console.error(
-        'Invalid stored user data:',
-        error
-      );
-
-      localStorage.removeItem('user');
-      localStorage.removeItem('token');
-
-      window.location.href =
-        '/login';
-
+      if (error.status !== 401) console.error('Session check failed:', error.status);
       return;
     }
 
