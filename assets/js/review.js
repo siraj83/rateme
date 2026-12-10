@@ -293,6 +293,21 @@ document.getElementById('reviewForm').addEventListener('submit', async (e) => {
   };
 
   try {
+    const browserKey = 'rateme.review.browser';
+    let browser = localStorage.getItem(browserKey);
+    if (!browser) {
+      browser = crypto.randomUUID();
+      localStorage.setItem(browserKey, browser);
+    }
+    const requestKey = `rateme.review.request.${productId}`;
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(payload)));
+    const signature = Array.from(new Uint8Array(digest)).join(',');
+    const previous = JSON.parse(sessionStorage.getItem(requestKey) || 'null');
+    const requestId = previous?.signature === signature ? previous.id : crypto.randomUUID();
+    sessionStorage.setItem(requestKey, JSON.stringify({ signature, id: requestId }));
+    payload.device_token = browser;
+    payload.idempotency_key = requestId;
+
     const res = await fetch(`/api/products/${productId}/reviews`, {
       method: 'POST',
       headers: {
@@ -305,12 +320,13 @@ document.getElementById('reviewForm').addEventListener('submit', async (e) => {
 
     if (!data.success) {
       showToast(
-        Locale.REVIEWS.SEND_ERROR,
+        data.message || Locale.REVIEWS.SEND_ERROR,
         'error'
       );
       return;
     }
 
+    sessionStorage.removeItem(requestKey);
     document.getElementById('reviewForm').reset();
     closeReviewModal();
 

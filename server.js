@@ -1,3 +1,5 @@
+const { randomUUID } = require('node:crypto');
+const { isUuid, submitReview } = require('./services/reviewService');
 const express = require('express');
 const { rateLimit } = require('express-rate-limit');
 const cors = require('cors');
@@ -180,9 +182,11 @@ const supabase = createClient(
     }
 );
 
-app.use(cors());
+const allowedCorsOrigins = new Set((process.env.CORS_ORIGINS || '').split(',').map(origin => origin.trim()).filter(Boolean));
+app.use(cors({ origin: (origin, callback) => callback(null, allowedCorsOrigins.has(origin)) }));
 app.use(express.json());
-app.use(express.static(__dirname));
+app.disable('x-powered-by');
+app.use('/assets', express.static(path.join(__dirname, 'assets')));
 
 
 const adminLoginLimiter = rateLimit({
@@ -381,7 +385,7 @@ app.post('/api/admin/login', adminLoginLimiter, async (req, res) => {
         console.error(error);
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -399,7 +403,7 @@ app.get('/api/admin/dashboard', authenticateAdmin, async (req, res) => {
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -417,7 +421,7 @@ app.get('/api/admin/restaurants', authenticateAdmin, async (req, res) => {
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -435,7 +439,7 @@ app.get('/api/admin/plans', authenticateAdmin, async (req, res) => {
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -462,10 +466,9 @@ app.put('/api/admin/subscriptions/:id', authenticateAdmin, async (req, res) => {
         });
 
     } catch (error) {
-        res.status(500).json({
-            success: false,
-            error: error.message
-        });
+        if (error.status) return res.status(error.status).json({ success: false, message: error.message });
+        console.error('Subscription update failed:', error.code);
+        res.status(500).json({ success: false, message: 'تعذّر تحديث الاشتراك.' });
     }
 });
 
@@ -548,7 +551,7 @@ app.post('/api/login', restaurantLoginLimiter, async (req, res) => {
 
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -608,7 +611,7 @@ app.get('/api/subscription', authenticate, async (req, res) => {
 
         return res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -639,6 +642,19 @@ async function deleteImageFromStorage(imageUrl) {
 }
 
 // Add Products
+async function requireActiveSubscription(req, res, next) {
+    try {
+        const subscription = await subscriptionService.getCurrentSubscription(req.user.restaurant_id);
+        if (!subscription) {
+            return res.status(403).json({ success: false, message: 'يلزم اشتراك سارٍ.' });
+        }
+        next();
+    } catch (error) {
+        console.error('Subscription lookup failed:', error.code);
+        res.status(500).json({ success: false, message: 'تعذّر التحقق من الاشتراك.' });
+    }
+}
+
 app.post('/api/products', authenticate, async (req, res) => {
     try {
         const {
@@ -699,7 +715,7 @@ app.post('/api/products', authenticate, async (req, res) => {
 
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -740,12 +756,12 @@ app.get('/api/products', authenticate, async (req, res) => {
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
 
-app.put('/api/products/:id', authenticate, async (req, res) => {
+app.put('/api/products/:id', authenticate, requireActiveSubscription, async (req, res) => {
     try {
         const {
             name,
@@ -817,12 +833,12 @@ app.put('/api/products/:id', authenticate, async (req, res) => {
         console.error(error);
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
 
-app.delete('/api/products/:id', authenticate, async (req, res) => {
+app.delete('/api/products/:id', authenticate, requireActiveSubscription, async (req, res) => {
     try {
         const result = await db.query(
             `
@@ -851,7 +867,7 @@ app.delete('/api/products/:id', authenticate, async (req, res) => {
         console.error(error);
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -892,7 +908,7 @@ app.get('/api/restaurant/me', authenticate, async (req, res) => {
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -958,68 +974,46 @@ app.put('/api/restaurant/me', authenticate, async (req, res) => {
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
 
 // add review
-app.post('/api/products/:id/reviews', async (req, res) => {
+const reviewLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 60,
+    keyGenerator: req => req.body.device_token.toLowerCase(),
+    standardHeaders: 'draft-8',
+    legacyHeaders: false
+});
+
+function requireReviewBrowser(req, res, next) {
+    if (!isUuid(req.body?.device_token)) {
+        return res.status(400).json({ success: false, message: 'معرّف المتصفح غير صالح.' });
+    }
+    next();
+}
+
+app.post('/api/products/:id/reviews', requireReviewBrowser, reviewLimiter, async (req, res) => {
     try {
-        const {
-            taste_rating,
-            presentation_rating,
-            price_rating,
-            comment,
-            customer_name,
-            visit_date,
-            branch_id
-        } = req.body;
-
-        const avgRating =
-            (Number(taste_rating) + Number(presentation_rating) + Number(price_rating)) / 3;
-
-        const result = await db.query(
-            `
-            INSERT INTO reviews
-            (
-                product_id,
-                rating,
-                taste_rating,
-                presentation_rating,
-                price_rating,
-                comment,
-                customer_name,
-                visit_date,
-                branch_id
-            )
-            VALUES
-            ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-            RETURNING *
-            `,
-            [
-                req.params.id,
-                Math.round(avgRating),
-                taste_rating,
-                presentation_rating,
-                price_rating,
-                comment,
-                customer_name,
-                visit_date || null,
-                branch_id || null
-            ]
-        );
-
-        res.json({
-            success: true,
-            review: result.rows[0]
-        });
-
+        const outcome = await submitReview(db, req.params.id, req.body);
+        if (outcome === 'created' || outcome === 'replayed') {
+            return res.json({ success: true });
+        }
+        const failures = {
+            invalid: [400, 'بيانات التقييم غير صالحة.'],
+            unavailable: [404, 'المنتج أو الفرع غير متاح للتقييم.'],
+            conflict: [409, 'أُرسل تقييم لهذا المنتج اليوم أو استُخدم معرّف الطلب سابقًا.']
+        };
+        const [status, message] = failures[outcome];
+        res.status(status).json({ success: false, message });
     } catch (error) {
-        res.status(500).json({
-            success: false,
-            error: error.message
-        });
+        if (['22007', '22008'].includes(error.code)) {
+            return res.status(400).json({ success: false, message: 'تاريخ الزيارة غير صالح.' });
+        }
+        console.error('Review submission failed:', error.code);
+        res.status(500).json({ success: false, message: 'تعذّر إرسال التقييم.' });
     }
 });
 // averge review
@@ -1047,7 +1041,7 @@ app.get('/api/products/:id/rating-summary', async (req, res) => {
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -1164,7 +1158,7 @@ app.get('/api/public/restaurant/:slug', async (req, res) => {
 
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -1325,7 +1319,7 @@ app.get('/api/dashboard/stats', authenticate, async (req, res) => {
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -1362,17 +1356,15 @@ app.get('/api/dashboard/branch-stats', authenticate, async (req, res) => {
         console.error(error);
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
 
 // Upload Image
-app.post('/api/upload-image', authenticate, handleImageUpload, async (req, res) => {
+app.post('/api/upload-image', authenticate, requireActiveSubscription, handleImageUpload, async (req, res) => {
     try {
         console.log('Upload request received');
-        console.log('Bucket:', process.env.SUPABASE_BUCKET);
-        console.log('File:', req.file ? req.file.originalname : 'NO FILE');
 
         if (!req.file) {
             return res.status(400).json({
@@ -1381,7 +1373,7 @@ app.post('/api/upload-image', authenticate, handleImageUpload, async (req, res) 
             });
         }
 
-        const safeFileName = `${Date.now()}-${Math.round(Math.random() * 1e9)}.webp`;
+        const safeFileName = `${randomUUID()}.webp`;
         const fileName = `${req.user.restaurant_id}/products/${safeFileName}`;
 
 
@@ -1492,20 +1484,19 @@ app.post('/api/upload-image', authenticate, handleImageUpload, async (req, res) 
 
         console.log('Uploading to path:', fileName);
 
-        const { data: uploadData, error } = await supabase.storage
+        const { error } = await supabase.storage
             .from(process.env.SUPABASE_BUCKET)
             .upload(fileName, compressedImage, {
                 contentType: 'image/webp',
                 upsert: false
             });
 
-        console.log('Upload data:', uploadData);
         console.log('Upload error:', error);
 
         if (error) {
             return res.status(500).json({
                 success: false,
-                error: error.message
+                message: 'تعذّر تنفيذ الطلب.'
             });
         }
 
@@ -1523,7 +1514,7 @@ app.post('/api/upload-image', authenticate, handleImageUpload, async (req, res) 
 
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -1666,27 +1657,7 @@ app.post('/api/register', registerLimiter, async (req, res) => {
             ]
         );
 
-        await client.query(
-            `
-            INSERT INTO subscriptions
-            (
-                restaurant_id,
-                plan_id,
-                status,
-                payment_status,
-                starts_at,
-                ends_at
-            )
-            VALUES
-            ($1,$2,$3,$4,NOW(),NOW() + INTERVAL '1 year')
-            `,
-            [
-                restaurant.id,
-                selectedPlanResult.rows[0].id,
-                'active',
-                'pending'
-            ]
-        );
+        await subscriptionService.createTrial(client, restaurant.id, selectedPlanResult.rows[0].id);
 
         const user = userResult.rows[0];
 
@@ -1725,7 +1696,7 @@ app.post('/api/register', registerLimiter, async (req, res) => {
 
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
 
     } finally {
@@ -1764,7 +1735,7 @@ app.get('/api/branches', authenticate, async (req, res) => {
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -1826,12 +1797,12 @@ app.post('/api/branches', authenticate, async (req, res) => {
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
 
-app.put('/api/branches/:id', authenticate, async (req, res) => {
+app.put('/api/branches/:id', authenticate, requireActiveSubscription, async (req, res) => {
     try {
         const {
             name,
@@ -1884,12 +1855,12 @@ app.put('/api/branches/:id', authenticate, async (req, res) => {
 
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
 
-app.delete('/api/branches/:id', authenticate, async (req, res) => {
+app.delete('/api/branches/:id', authenticate, requireActiveSubscription, async (req, res) => {
     const client = await db.connect();
 
     try {
@@ -1992,7 +1963,7 @@ app.delete('/api/branches/:id', authenticate, async (req, res) => {
 
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
 
     } finally {
@@ -2092,7 +2063,7 @@ app.get('/api/admin/restaurants/:id/activity', authenticateAdmin, async (req, re
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -2120,7 +2091,7 @@ app.put('/api/admin/plans/:id', authenticateAdmin, async (req, res) => {
         console.error(error);
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -2248,7 +2219,7 @@ app.get('/api/admin/subscriptions/:id/invoice', authenticateAdmin, async (req, r
         console.error(error);
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -2265,7 +2236,7 @@ app.get('/api/admin/platform-settings', authenticateAdmin, async (req, res) => {
     } catch (error) {
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
@@ -2281,15 +2252,17 @@ app.put('/api/admin/platform-settings', authenticateAdmin, async (req, res) => {
         });
 
     } catch (error) {
+        if (error.status) return res.status(error.status).json({ success: false, message: error.message });
         res.status(500).json({
             success: false,
-            error: error.message
+            message: 'تعذّر تنفيذ الطلب.'
         });
     }
 });
 
-const PORT = 3000;
+if (require.main === module) {
+    const port = process.env.PORT || 3000;
+    app.listen(port, () => console.log(`Rate Me listening on port ${port}`));
+}
 
-app.listen(PORT, () => {
-    console.log(`✅ Rate Me Server running at http://localhost:${PORT}`);
-});
+module.exports = app;

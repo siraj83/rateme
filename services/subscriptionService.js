@@ -16,6 +16,8 @@ async function getCurrentSubscription(restaurantId) {
     WHERE
       s.restaurant_id = $1
       AND s.status IN ('active', 'trial')
+      AND (COALESCE(s.ends_at, s.trial_ends_at) > LOCALTIMESTAMP
+           OR (s.status = 'active' AND s.ends_at IS NULL))
     ORDER BY s.created_at DESC
     LIMIT 1
     `,
@@ -178,7 +180,22 @@ async function getSubscriptionSummary(restaurantId) {
     };
 }
 
+async function createTrial(client, restaurantId, planId) {
+    await client.query(
+        `INSERT INTO subscriptions
+           (restaurant_id, plan_id, status, payment_status, starts_at, ends_at, trial_ends_at)
+         SELECT $1, $2, 'trial', 'pending', LOCALTIMESTAMP, expiry, expiry
+         FROM (
+             SELECT LOCALTIMESTAMP + make_interval(days => COALESCE(
+                 (SELECT trial_days FROM platform_settings ORDER BY created_at, id LIMIT 1), 14
+             )) AS expiry
+         ) AS trial`,
+        [restaurantId, planId]
+    );
+}
+
 module.exports = {
+    createTrial,
     getCurrentSubscription,
     getSubscriptionSummary,
     canAddProduct,

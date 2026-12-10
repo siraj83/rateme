@@ -245,7 +245,7 @@ async function loadPlatformSettings() {
     document.getElementById('platformCurrency').value = s.currency || 'د.ل';
     document.getElementById('platformCurrencyCode').value = s.currency_code || 'LYD';
     document.getElementById('platformInvoicePrefix').value = s.invoice_prefix || 'INV';
-    document.getElementById('platformTrialDays').value = s.trial_days || 7;
+    document.getElementById('platformTrialDays').value = s.trial_days ?? 14;
     document.getElementById('platformInvoiceFooter').value = s.invoice_footer || '';
 }
 
@@ -264,7 +264,7 @@ async function savePlatformSettings(e) {
         currency: document.getElementById('platformCurrency').value.trim(),
         currency_code: document.getElementById('platformCurrencyCode').value.trim(),
         invoice_prefix: document.getElementById('platformInvoicePrefix').value.trim(),
-        trial_days: Number(document.getElementById('platformTrialDays').value || 7),
+        trial_days: Number(document.getElementById('platformTrialDays').value || 14),
         invoice_footer: document.getElementById('platformInvoiceFooter').value.trim()
     };
 
@@ -565,6 +565,7 @@ window.openSubscriptionEditor = function (subscriptionId) {
     document.getElementById('subscriptionStatus').value =
         restaurant.subscription_status || 'active';
 
+    document.getElementById('subscriptionPaymentAction').value = '';
     document.getElementById('paymentReference').value =
         restaurant.payment_reference || '';
 
@@ -609,6 +610,7 @@ async function saveSubscriptionChanges(e) {
     const subscriptionId = document.getElementById('subscriptionId').value;
 
     const payload = {
+        action: document.getElementById('subscriptionPaymentAction').value || undefined,
         plan_id: document.getElementById('subscriptionPlan').value,
         payment_status: document.getElementById('paymentStatus').value,
         status: document.getElementById('subscriptionStatus').value,
