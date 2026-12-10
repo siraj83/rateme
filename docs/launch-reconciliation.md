@@ -1,5 +1,7 @@
 # Rate Me release reconciliation
 
+> Pre-production proof checklist: [Production preflight and recovery rehearsal](production-preflight.md). The preflight is read-only against live services; any live migration, deployment or merge of PR #1 requires a separate explicit approval.
+
 ## Release inputs
 
 - Production checkout HEAD `2ecf882`, with staged, unstaged and untracked source inventoried separately.
