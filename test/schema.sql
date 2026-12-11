@@ -50,6 +50,7 @@ CREATE TABLE platform_activity_logs (
     admin_id uuid,
     restaurant_id uuid REFERENCES restaurants ON DELETE CASCADE,
     action text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     old_value jsonb,
     new_value jsonb
 );
