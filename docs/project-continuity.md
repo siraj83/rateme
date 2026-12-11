@@ -88,6 +88,15 @@ Read first: [Production preflight](production-preflight.md) and [Launch reconcil
 - **Supabase read-only inventory 2026-12-11:** a project named **Rate Me Staging** exists and is `ACTIVE_HEALTHY`. This does **not** establish that it is disposable, synthetic or empty. No schema, permission or production changes were made. Do **not** run destructive integration tests against shared Staging.
 - **Remaining gates:** approve a truly disposable synthetic hosted Staging scope, validate provider transaction pooler/TLS with separate runtime/operator/reviewer identities and two Express instances, enforce frozen-by-default and explicit audited reopen, verify replay/CSRF/tenant isolation, clean fixtures. Independent production historic receipts and cutover settings still require owner approval. **Production NO-GO.**
 
+## Hosted Staging read-only preflight — Codex report, 2026-12-11
+
+- Operator's read-only report recorded in [Issue #6 comment 7616474745](https://github.com/siraj83/rateme/issues/6#issuecomment-7616474745). Candidate PR #12 `4af7a50f20086fe2ddf3847ee900ff3c6fa8444f` unchanged.
+- **PASS (operator-reported):** Rate Me Staging `iuevrjambjlamvekryzd`, `ACTIVE_HEALTHY`, PostgreSQL 17.12; existing `rateme_stage_app` restricted non-owner/non-BYPASSRLS role; read-only session/transaction pooler TLS 1.3 with Supabase CA and verified hostname.
+- **BLOCKED:** no proof current hosted Staging is disposable and synthetic-only; reviewer/operator distinct identities not provisioned/verified; IPv6-only Direct DB endpoint unreachable from probe environment. No hosted write tests attempted.
+- **001–004 PRESENT, 005 ABSENT:** hosted write-freeze functions/tables/triggers do not yet exist. No 005 deployment was attempted, so do not label this an execution regression. The database may hold pre-existing Staging data and cannot be reset or modified until approved.
+- **NEXT:** explicitly approve a *separate disposable synthetic scope* (new isolated project preferred over unverified shared Staging), verify cost/quota and exact permission boundary, provision separate reviewer/operator identities privately, test provider TLS/pooler and 001–005 using two Express instances on only the approved target. The local destructive suite must never be run against an unapproved shared project.
+- **Production remains NO-GO**, independent evidence for real historic payment references and release gates still outstanding.
+
 ## Non-negotiable operating safeguards for Codex and reviewers
 - **Never** `git reset --hard`, `git clean -fd`, force push, bulk-stage via `git add -A` without explicit reviewed scope, modify dirty production checkout or overwrite unpublished work.
 - **Never** merge PR #1, deploy, restart PM2, change Nginx/prod credentials/roles, run live migrations or mutate production data without a distinct explicit owner approval.
@@ -96,7 +105,7 @@ Read first: [Production preflight](production-preflight.md) and [Launch reconcil
 - Codex chat in VS Code is **not automatically readable** by a separate ChatGPT web chat. Persist meaningful decisions, verified commands/results, blockers and next-step handoffs in project docs/issues/PRs (redacted), and cite stable revisions.
 
 ## Next actions in priority order (no implicit permission to perform prod changes)
-1. Verify **Rate Me Staging** is an approved empty/disposable synthetic scope, or provision an isolated approved scratch environment. Do not use production/customer data; do not run the destructive local suite against shared hosted project.
+1. **Owner approval required:** do not use current Rate Me Staging for destructive acceptance because disposability/synthetic-only scope is unverified. Approve a new isolated disposable synthetic environment (or demonstrate safe isolation), scoped cleanup and separate operator/reviewer credentials, including cost/quota considerations. Meanwhile only perform read-only planning.
 2. Rehearse the exact PR #12 tree on approved hosted Staging with real provider TLS/transaction pooler, distinct restricted runtime/operator/reviewer identities, two Express processes, 001–005, default freeze and independently attested finance manifests. Execute destructive fault injection only in a dedicated disposable cluster.
 3. Confirm real historic payment evidence provenance, separate reviewer identity custody and complete independent reconciliation before any production reopen. DB exports alone are insufficient.
 4. Benchmark sandbox-enabled Chromium PDF concurrency 3/5/10 on a sufficiently sized isolated host, with queue, abort, memory and cleanup checks; concurrency=1 and 12s remain provisional.
