@@ -123,7 +123,7 @@ test('review form ignores a double submit and reuses the request ID after a fail
 });
 
 test('Chromium renders untrusted labels literally and blocks executable URLs', { skip: !process.env.CHROME_BIN }, async t => {
-    const browser = await require('puppeteer').launch({ executablePath:process.env.CHROME_BIN, headless:'new', args:['--no-sandbox'] });
+    const browser = await require('playwright-core').chromium.launch({ executablePath:process.env.CHROME_BIN });
     t.after(() => browser.close());
     const page = await browser.newPage();
     await page.goto('http://127.0.0.1').catch(() => {});
@@ -258,9 +258,10 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
             }
         }
         const response = await fetch(base + path, { method, headers, body: body instanceof FormData ? body : body && JSON.stringify(body) });
-        const content = await response.text();
+        const content = response.headers.get('content-type') === 'application/pdf'
+            ? Buffer.from(await response.arrayBuffer()) : await response.text();
         const kind = path.includes('/admin/login') ? 'admin' : 'restaurant';
-        return { status: response.status, json: content ? JSON.parse(content) : null,
+        return { status: response.status, json: typeof content === 'string' && content ? JSON.parse(content) : null, pdf: Buffer.isBuffer(content) ? content : null,
             headers: response.headers, session: { kind, cookie: cookies(response) } };
     }
     const login = await api('/api/admin/login', {
@@ -411,6 +412,16 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
             await assert.rejects(appDb.query("DELETE FROM subscription_payment_operations WHERE true"), { code: '42501' });
         });
         assert.equal((await appDb.query('SELECT id FROM restaurants')).rowCount, 0);
+    });
+
+    await t.test('administrator can render an invoice with real Chromium', { skip: !process.env.CHROME_BIN }, async () => {
+        const path = `/api/admin/subscriptions/${subscription.id}/invoice`;
+        assert.equal((await api(path, { token: tenant.token })).status, 401);
+        const response = await api(path, { token: admin });
+        assert.equal(response.status, 200);
+        assert.match(response.headers.get('content-disposition'), /^attachment;/);
+        assert.equal(response.pdf.subarray(0, 5).toString(), '%PDF-');
+        assert.ok(response.pdf.length > 1000);
     });
 
     await t.test('pending and legacy active subscriptions have separate display and eligibility', async () => {

@@ -13,7 +13,7 @@ const subscriptionService = require('./services/subscriptionService');
 const adminService = require('./services/adminService');
 const platformSettingsService = require('./services/platformSettingsService');
 const generateInvoiceTemplate = require('./templates/pdf/invoiceTemplate');
-const puppeteer = require('puppeteer');
+const { chromium } = require('playwright-core');
 const app = express();
 // الوثوق بـ Nginx المحلي فقط
 app.set('trust proxy', 'loopback');
@@ -1312,11 +1312,13 @@ app.post('/api/upload-image', authenticate, requireActiveSubscription, handleIma
 
 
         // التحقق من محتوى الصورة الفعلي
+        const MAX_IMAGE_PIXELS = 100_000_000;
         let imageMetadata;
 
         try {
             imageMetadata = await sharp(
-                req.file.buffer
+                req.file.buffer,
+                { limitInputPixels: MAX_IMAGE_PIXELS }
             ).metadata();
 
         } catch (error) {
@@ -1369,7 +1371,6 @@ app.post('/api/upload-image', authenticate, requireActiveSubscription, handleIma
         }
 
         // حماية السيرفر من الصور شديدة الدقة
-        const MAX_IMAGE_PIXELS = 100_000_000;
 
         if (width * height > MAX_IMAGE_PIXELS) {
             return res.status(422).json({
@@ -2085,58 +2086,25 @@ app.get('/api/admin/subscriptions/:id/invoice', authenticateAdmin, async (req, r
             invoiceNo,
             currency
         });
-        const browser = await puppeteer.launch({
-            headless: 'new',
-            executablePath: '/usr/bin/chromium-browser',
-            args: [
-                '--no-sandbox',
-                '--disable-setuid-sandbox',
-                '--disable-dev-shm-usage',
-                '--disable-gpu'
-            ],
+        const browser = await chromium.launch({
+            executablePath: process.env.CHROME_BIN || '/usr/bin/chromium-browser',
+            chromiumSandbox: process.env.NODE_ENV === 'production',
             timeout: 60000
         });
-
-        const page = await browser.newPage();
-        await page.setJavaScriptEnabled(false);
-        await page.setContent(html, {
-            waitUntil: 'domcontentloaded',
-            timeout: 60000
-        });
-
-        await page.evaluate(async () => {
-            await document.fonts.ready;
-        });
-
-        await page.evaluate(async () => {
-            const images = Array.from(document.images);
-
-            await Promise.all(
-                images.map(image => {
-                    if (image.complete) return Promise.resolve();
-
-                    return new Promise(resolve => {
-                        image.onload = resolve;
-                        image.onerror = resolve;
-                    });
-                })
-            );
-        });
-
-
-        const pdfBuffer = await page.pdf({
-            format: 'A4',
-            printBackground: true,
-            preferCSSPageSize: true,
-            margin: {
-                top: '0mm',
-                right: '0mm',
-                bottom: '0mm',
-                left: '0mm'
-            }
-        });
-
-        await browser.close();
+        let pdfBuffer;
+        try {
+            const page = await browser.newPage({ javaScriptEnabled: false });
+            await page.setContent(html, { waitUntil: 'load', timeout: 60000 });
+            await page.evaluate(() => document.fonts.ready.then(() => undefined));
+            pdfBuffer = await page.pdf({
+                format: 'A4',
+                printBackground: true,
+                preferCSSPageSize: true,
+                margin: { top: '0mm', right: '0mm', bottom: '0mm', left: '0mm' }
+            });
+        } finally {
+            await browser.close();
+        }
 
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader(
