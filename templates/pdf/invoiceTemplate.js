@@ -49,6 +49,7 @@ function generateInvoiceTemplate({
   const invoiceFooter =
     settings?.invoice_footer ||
     'هذه الفاتورة صادرة إلكترونياً من منصة Rate Me.';
+  const extendedNotes = Array.from(String(invoiceFooter)).length > 140;
 
   const amount = Number(inv.price || 0).toFixed(2);
   const paymentStatus =
@@ -424,6 +425,42 @@ function generateInvoiceTemplate({
     background: #f97316;
     border-top-left-radius: 100%;
   }
+  /* Keep the signature and footer in the print flow. Long notes use a
+     continuation page so no text sits behind the decorative footer. */
+  .invoice-page {
+    min-height: 297mm;
+    height: auto;
+    padding-top: 12mm;
+    overflow: visible;
+    display: flex;
+    flex-direction: column;
+    overflow-wrap: anywhere;
+  }
+  .top { padding-bottom: 10px; }
+  .issue-date { margin: 10px 0; }
+  .card { padding: 16px; }
+  .card h2 { margin-bottom: 12px; }
+  .row { margin-bottom: 8px; }
+  th { padding: 10px; }
+  td { padding: 16px 10px; }
+  .middle { margin-top: 16px; }
+  .notes { padding: 16px; }
+  .bottom { margin: 14px 0 12px; break-inside: avoid; }
+  .footer {
+    position: static;
+    margin: auto -16mm 0;
+    min-height: 25mm;
+    height: auto;
+    flex: none;
+    break-inside: avoid;
+  }
+  .invoice-continuation {
+    break-before: page;
+    padding: 16mm;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+    line-height: 1.6;
+  }
 </style>
 </head>
 
@@ -534,7 +571,7 @@ function generateInvoiceTemplate({
 
       <div class="notes">
         <h3>ملاحظات</h3>
-        <div>${escapeHtml(invoiceFooter)}</div>
+        <div>${escapeHtml(extendedNotes ? "ترد الملاحظات الكاملة في الصفحة التالية." : invoiceFooter)}</div>
         <div style="margin-top:12px;">
           حالة الدفع الحالية:
           <span class="paid">${escapeHtml(paymentStatus)}</span>
@@ -573,6 +610,7 @@ function generateInvoiceTemplate({
     </div>
 
   </div>
+  ${extendedNotes ? `<section class="invoice-continuation"><h2>ملاحظات الفاتورة</h2><div>${escapeHtml(invoiceFooter)}</div></section>` : ''}
 </body>
 </html>
 `;

@@ -91,3 +91,14 @@ test('renderer cleans up a launch that resolves after cancellation', async () =>
     assert.equal(closes, 1);
     await delay(0);
 });
+
+
+test('extended Arabic invoice notes remain complete on a separate print page', () => {
+    const template = require('../templates/pdf/invoiceTemplate');
+    const notes = 'ملاحظات طويلة للفاتورة. '.repeat(20) + '<آخر سطر>';
+    const html = template({ ...input, settings: { invoice_footer: notes } });
+    assert.match(html, /ترد الملاحظات الكاملة في الصفحة التالية/);
+    assert.match(html, /class="invoice-continuation"/);
+    assert.match(html, /&lt;آخر سطر&gt;/);
+    assert.equal((html.match(/&lt;آخر سطر&gt;/g) || []).length, 1);
+});

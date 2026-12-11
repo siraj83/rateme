@@ -4,6 +4,7 @@ const generateInvoiceTemplate = require('../templates/pdf/invoiceTemplate');
 const { invoiceError } = require('./invoiceQueue');
 
 const maxLogoBytes = 256 * 1024;
+const maxNotesBytes = 16 * 1024;
 const maxHtmlBytes = 384 * 1024;
 const maxPdfBytes = 2 * 1024 * 1024;
 
@@ -43,6 +44,9 @@ async function renderInvoice({ inv, settings, invoiceNo, currency }, { signal, t
         return time;
     };
     // Reject oversized text before an external fetch or a browser launch.
+    if (Buffer.byteLength(String(settings?.invoice_footer ?? '')) > maxNotesBytes) {
+        throw invoiceError('INVOICE_TOO_LARGE', 422);
+    }
     const input = { inv, settings, invoiceNo, currency };
     let html = generateInvoiceTemplate(input);
     if (Buffer.byteLength(html) > maxHtmlBytes) throw invoiceError('INVOICE_TOO_LARGE', 422);
