@@ -512,6 +512,8 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
         const response = await api(path, { token: admin });
         assert.equal(response.status, 200);
         assert.match(response.headers.get('content-disposition'), /^attachment;/);
+        assert.equal(response.headers.get('cache-control'), 'no-store');
+        assert.match(response.headers.get('server-timing'), /invoice_queue;dur=.*invoice_render;dur=/);
         assert.equal(response.pdf.subarray(0, 5).toString(), '%PDF-');
         assert.ok(response.pdf.length > 1000);
     });

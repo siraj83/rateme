@@ -18,17 +18,6 @@ function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>"']/g, char => entities[char]);
 }
 
-function invoiceLogo(value) {
-  try {
-    const url = new URL(value);
-    const storage = new URL(process.env.SUPABASE_URL);
-    return url.protocol === 'https:' && url.origin === storage.origin &&
-      !url.username && !url.password && url.pathname.startsWith('/storage/v1/object/public/') ? url.href : '';
-  } catch {
-    return '';
-  }
-}
-
 function formatDate(value) {
   if (!value) return '-';
 
@@ -49,11 +38,11 @@ function generateInvoiceTemplate({
   inv,
   settings,
   invoiceNo,
-  currency
+  currency,
+  platformLogo = ''
 }) {
   const platformName = settings?.platform_name || 'Rate Me';
   const platformNameAr = settings?.platform_name_ar || 'قيمني';
-  const platformLogo = invoiceLogo(settings?.logo_url);
   const website = settings?.website || 'www.rateme.ly';
   const phone = settings?.phone || '0912345678';
   const address = settings?.address || 'طرابلس - ليبيا';
