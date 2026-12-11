@@ -12,6 +12,9 @@ const pool = new Pool({
   }
 });
 pool.on('error', error => console.error('Idle database connection failed:', error.code));
+// pg reports transport errors to query promises, but a checked-out client can
+// also emit an error between queries when the pool's idle listener is detached.
+pool.on('connect', client => client.on('error', () => {}));
 const scope = new AsyncLocalStorage();
 const keys = ['scope', 'tenant', 'actor', 'phone', 'username', 'slug', 'product', 'branch', 'request', 'payment', 'target'];
 

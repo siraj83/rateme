@@ -643,6 +643,19 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
         assert.equal(await countReviews(), reviewCount);
         assert.deepEqual(await financialManifest(), before);
 
+        // Terminate a checked-out connection between queries. Its transport
+        // error must not crash the process or leave the connection reusable.
+        const leased = await require('../db').connect();
+        try {
+            await leased.query('BEGIN');
+            const {rows:[{pid}]} = await leased.query('SELECT pg_backend_pid() AS pid');
+            const {rows:[{terminated}]} = await db.query('SELECT pg_terminate_backend($1, 5000) AS terminated', [pid]);
+            assert.equal(terminated, true);
+            await assert.rejects(leased.query('SELECT 1'));
+        } finally {
+            leased.release(true);
+        }
+
         await db.query('ALTER ROLE rateme_http_test NOLOGIN');
         try {
             await db.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename='rateme_http_test'");

@@ -23,7 +23,8 @@ async function requireOpen(_req, res, next) {
 function isUnavailable(error) {
     return ['RM503', '57P01', '57P02', '57P03', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT'].includes(error.code)
         || error.code?.startsWith('08')
-        || ['timeout exceeded when trying to connect', 'Connection terminated unexpectedly'].includes(error.message);
+        || ['timeout exceeded when trying to connect', 'Connection terminated unexpectedly',
+            'Client has encountered a connection error and is not queryable'].includes(error.message);
 }
 
 module.exports = { guardSql, unavailable, requireOpen, isUnavailable };
