@@ -2193,7 +2193,26 @@ app.put('/api/admin/platform-settings', authenticateAdmin, async (req, res) => {
 
 if (require.main === module) {
     const port = process.env.PORT || 3000;
-    app.listen(port, () => console.log(`Rate Me listening on port ${port}`));
+    // A reverse proxy on the same machine should be the only ingress to Express.
+    const bindHost = process.env.APP_BIND_HOST || '127.0.0.1';
+    if (process.env.NODE_ENV === 'production') {
+        let origin;
+        try {
+            origin = new URL(process.env.APP_ORIGIN);
+        } catch {
+            throw new Error('APP_ORIGIN must be configured as an HTTPS origin');
+        }
+        if (origin.protocol !== 'https:' || origin.origin !== process.env.APP_ORIGIN || origin.username || origin.password) {
+            throw new Error('APP_ORIGIN must be the exact external HTTPS origin');
+        }
+        if (bindHost !== '127.0.0.1' && bindHost !== '::1') {
+            throw new Error('Production APP_BIND_HOST must be loopback behind Nginx');
+        }
+    }
+    const listener = app.listen(port, bindHost, () => {
+        const { address, port: listeningPort } = listener.address();
+        console.log(`Rate Me listening on ${address}:${listeningPort}`);
+    });
 }
 
 module.exports = app;

@@ -2,9 +2,68 @@ const assert = require('node:assert/strict');
 const { randomUUID, webcrypto } = require('node:crypto');
 const { readFile } = require('node:fs/promises');
 const { once } = require('node:events');
+const { spawn, spawnSync } = require('node:child_process');
+const { mkdtempSync, rmSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
 const { test } = require('node:test');
 const { runInNewContext } = require('node:vm');
 const { submitReview } = require('../services/reviewService');
+
+test('production startup validates the canonical origin and binds to loopback', async t => {
+    const cwd = mkdtempSync(join(tmpdir(), 'rateme-startup-'));
+    t.after(() => rmSync(cwd, { recursive: true }));
+    const server = require.resolve('../server');
+    const env = {
+        NODE_ENV: 'production', PORT: '0', DOTENV_CONFIG_QUIET: 'true',
+        SUPABASE_URL: 'https://fixture.invalid', SUPABASE_SERVICE_KEY: 'fixture-only'
+    };
+    const origin = 'https://rateme.example';
+    for (const setting of [{}, { APP_ORIGIN: 'http://rateme.example' },
+        { APP_ORIGIN: origin + '/api' }, { APP_ORIGIN: origin + '/' },
+        { APP_ORIGIN: 'https://user@rateme.example' }, { APP_ORIGIN: origin + '?test=1' }]) {
+        const result = spawnSync(process.execPath, [server], {
+            cwd, env: { ...env, ...setting }, encoding: 'utf8', timeout: 5000
+        });
+        assert.equal(result.status, 1);
+        assert.match(result.stderr, /APP_ORIGIN must/);
+        assert.doesNotMatch(result.stdout, /listening/);
+    }
+    for (const host of ['0.0.0.0', '::', '192.0.2.10']) {
+        const result = spawnSync(process.execPath, [server], {
+            cwd, env: { ...env, APP_ORIGIN: origin, APP_BIND_HOST: host }, encoding: 'utf8', timeout: 5000
+        });
+        assert.equal(result.status, 1);
+        assert.match(result.stderr, /Production APP_BIND_HOST must be loopback/);
+        assert.doesNotMatch(result.stdout, /listening/);
+    }
+
+    const child = spawn(process.execPath, [server], { cwd, env: { ...env, APP_ORIGIN: origin } });
+    t.after(async () => {
+        if (child.exitCode !== null || child.signalCode !== null) return;
+        const exited = once(child, 'exit');
+        child.kill();
+        await exited;
+    });
+    const port = await new Promise((resolve, reject) => {
+        let output = '';
+        const timeout = setTimeout(() => reject(new Error('Server did not start')), 5000);
+        child.once('exit', code => {
+            clearTimeout(timeout);
+            reject(new Error(`Server exited early (${code})`));
+        });
+        child.stdout.on('data', chunk => {
+            output += chunk;
+            const bound = output.match(/Rate Me listening on 127\.0\.0\.1:(\d+)/);
+            if (bound) {
+                clearTimeout(timeout);
+                resolve(bound[1]);
+            }
+        });
+    });
+    const response = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(response.status, 200);
+});
 
 test('invalid review input is rejected before querying the database', async () => {
     assert.equal(await submitReview({}, randomUUID(), { taste_rating: 6 }), 'invalid');
