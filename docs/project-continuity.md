@@ -31,6 +31,7 @@
 | PR #7 `launch/preprod-hardening → launch/readiness` | **OPEN / DRAFT** at `dff45a77759114d4d6d0e47d10400412297df5c8` | loopback/HTTPS origin startup hardening; 15/15 CI tests reported in issue #8 |
 | PR #9 `launch/dependency-audit → launch/preprod-hardening` | **OPEN / DRAFT** at `cb21c3b479c537ca2b24d7107d895911f10e5209` | npm advisory patches; Node 20.20.2/22.24.0 each 16 tests reported, staging smoke reported |
 | PR #11 `launch/write-freeze → launch/dependency-audit` | **OPEN / DRAFT** at `769e2727c3850de9d319620ffa297e92bcb38e10` | migration 005, shared PostgreSQL freeze gate, guarded financial/review writes and reconciliation |
+| PR #12 `launch/write-freeze-review → launch/write-freeze` | **OPEN / DRAFT** at `4af7a50f20086fe2ddf3847ee900ff3c6fa8444f` | independent evidence approval, stricter payment history validation, PgBouncer review |
 | Issue #6 | **OPEN / BLOCKER** | verified backup, isolated restore, operator/server/TLS role preflight; no production change |
 | Issue #8 | **OPEN** | 17 old npm advisories (1 critical/15 high/1 moderate) initially recorded at PR #7 head; PR #9 reports zero in both audit scans **on its branch** — pending review/merge and production proof |
 
@@ -78,6 +79,15 @@ Read first: [Production preflight](production-preflight.md) and [Launch reconcil
 - **Documentation discrepancy for review:** `docs/production-preflight.md` links to migration 005 but its original numbered release steps still describe applying only `001→004` and checking four ledger versions. Harmonize the runbook for `001→005`, including frozen-by-default and operator reconciliation, before staging sign-off.
 - **Do not confuse health with write readiness:** `/health` may return 200 while `WRITE_FROZEN` blocks writes. An approved release plan must explicitly verify both.
 
+## Independent finance approval + provider Staging gate — PR #12, GitHub verified 2026-12-11
+
+- [Draft PR #12](https://github.com/siraj83/rateme/pull/12) is stacked on #11 at `4af7a50f20086fe2ddf3847ee900ff3c6fa8444f`. [GitHub Actions run 48751925594](https://github.com/siraj83/rateme/actions/runs/48751925594) concluded **success on that exact SHA** with Node 20/22 CI. PR reports 16 standard tests per version (two browser skips), 18 isolated Chromium Sandbox tests and zero npm advisories. Hosted Supabase acceptance has **not** run.
+- Fixes: independent reviewer approval under a separate PostgreSQL login, linked to exact financial manifests, SHA-256 of independently examined external evidence, case reference and current committed freeze epoch; resumption requires a distinct operator login. Current payment status must agree with latest recorded activity; bounded preflight gate checks discard broken connections, with DB-trigger protection retained.
+- **Human evidence verification remains mandatory:** SHA-256 and a case reference bind an approval; they do not authenticate source receipts or guarantee operational independence if the same person controls both database logins.
+- PR #12 updates write-freeze, preflight and reconciliation runbooks for migration `001→005` and provider Staging. If disposable Staging already applied an earlier 005, close ingress, commit freeze and reapply reviewed 005; the version marker alone does not verify current function definitions.
+- **Supabase read-only inventory 2026-12-11:** a project named **Rate Me Staging** exists and is `ACTIVE_HEALTHY`. This does **not** establish that it is disposable, synthetic or empty. No schema, permission or production changes were made. Do **not** run destructive integration tests against shared Staging.
+- **Remaining gates:** approve a truly disposable synthetic hosted Staging scope, validate provider transaction pooler/TLS with separate runtime/operator/reviewer identities and two Express instances, enforce frozen-by-default and explicit audited reopen, verify replay/CSRF/tenant isolation, clean fixtures. Independent production historic receipts and cutover settings still require owner approval. **Production NO-GO.**
+
 ## Non-negotiable operating safeguards for Codex and reviewers
 - **Never** `git reset --hard`, `git clean -fd`, force push, bulk-stage via `git add -A` without explicit reviewed scope, modify dirty production checkout or overwrite unpublished work.
 - **Never** merge PR #1, deploy, restart PM2, change Nginx/prod credentials/roles, run live migrations or mutate production data without a distinct explicit owner approval.
@@ -86,11 +96,11 @@ Read first: [Production preflight](production-preflight.md) and [Launch reconcil
 - Codex chat in VS Code is **not automatically readable** by a separate ChatGPT web chat. Persist meaningful decisions, verified commands/results, blockers and next-step handoffs in project docs/issues/PRs (redacted), and cite stable revisions.
 
 ## Next actions in priority order (no implicit permission to perform prod changes)
-1. Review PR #11 migration 005, permissions and fail-closed writer inventory locally; **update the production runbook to 001→005 and frozen-by-default** on a reviewable draft branch. No live migration.
-2. Prepare safe **synthetic hosted Staging** acceptance (not production) with actual restricted runtime identity and real connection-pooler behavior, operator-only freeze/resume, dual-instance drain, connection-loss recovery and 503 behavior. Execute only with existing staging authorization; no real customer data.
-3. Define an independent and privacy-preserving owner-approved historical reference attestation process; unresolved or conflicting references keep `WRITE_FROZEN` active. Do not infer completeness merely from exported DB rows.
-4. Benchmark sandbox-enabled `/snap/bin/chromium` invoice concurrency 3/5/10 in a dedicated sufficiently sized environment, with queueing, hard timeout cancellation, memory caps and cleanup. Use concurrency=1 only as a temporary planning assumption.
-5. Review stacked PRs #7/#9/#11, production ingress/TLS/least-privilege credentials/backup custody, and deployment/write-freeze cutover. Keep `2ecf882` unpublished changes untouched. Seek separate explicit owner approval before any production mutation, merge of PR #1, PM2, Nginx, role/credential or database changes.
+1. Verify **Rate Me Staging** is an approved empty/disposable synthetic scope, or provision an isolated approved scratch environment. Do not use production/customer data; do not run the destructive local suite against shared hosted project.
+2. Rehearse the exact PR #12 tree on approved hosted Staging with real provider TLS/transaction pooler, distinct restricted runtime/operator/reviewer identities, two Express processes, 001–005, default freeze and independently attested finance manifests. Execute destructive fault injection only in a dedicated disposable cluster.
+3. Confirm real historic payment evidence provenance, separate reviewer identity custody and complete independent reconciliation before any production reopen. DB exports alone are insufficient.
+4. Benchmark sandbox-enabled Chromium PDF concurrency 3/5/10 on a sufficiently sized isolated host, with queue, abort, memory and cleanup checks; concurrency=1 and 12s remain provisional.
+5. Preserve checkout `2ecf882` unpublished changes; review stacked PRs #7/#9/#11/#12, live proxy/origin/TLS/role and backup/cutover gates; get a separate explicit go/no-go before touching production or merging PR #1.
 
 ## Session handoff template (copy into PR descriptions / redacted Codex handoffs)
 - Date/time (Libya); environment (local/staging/production-read-only); operator
