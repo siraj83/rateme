@@ -30,6 +30,7 @@
 | PR #5 `launch/security-reconciliation → launch/readiness` | **MERGED 2026-12-10** | preserved production-only features and hardened sessions/rendering |
 | PR #7 `launch/preprod-hardening → launch/readiness` | **OPEN / DRAFT** at `dff45a77759114d4d6d0e47d10400412297df5c8` | loopback/HTTPS origin startup hardening; 15/15 CI tests reported in issue #8 |
 | PR #9 `launch/dependency-audit → launch/preprod-hardening` | **OPEN / DRAFT** at `cb21c3b479c537ca2b24d7107d895911f10e5209` | npm advisory patches; Node 20.20.2/22.24.0 each 16 tests reported, staging smoke reported |
+| PR #11 `launch/write-freeze → launch/dependency-audit` | **OPEN / DRAFT** at `769e2727c3850de9d319620ffa297e92bcb38e10` | migration 005, shared PostgreSQL freeze gate, guarded financial/review writes and reconciliation |
 | Issue #6 | **OPEN / BLOCKER** | verified backup, isolated restore, operator/server/TLS role preflight; no production change |
 | Issue #8 | **OPEN** | 17 old npm advisories (1 critical/15 high/1 moderate) initially recorded at PR #7 head; PR #9 reports zero in both audit scans **on its branch** — pending review/merge and production proof |
 
@@ -67,6 +68,16 @@ Read first: [Production preflight](production-preflight.md) and [Launch reconcil
 4. Benchmark sandbox-enabled Chromium with memory headroom at 3/5/10 concurrency; implement/verify bounded queue, 429/503 policies as appropriate, explicit timeout abort and browser teardown; stress PDFs with Arabic fonts, test failure handling. Keep temporary concurrency 1 only as a conservative proposal pending approval.
 5. Independently satisfy remaining live configuration/cutover controls: `APP_ORIGIN`, `APP_BIND_HOST`, `CHROME_BIN`, Nginx external-port exposure/HSTS, restricted DB runtime and both-hop TLS, off-host backup/key custody, fresh consistent release checkpoint, explicit go/no-go. **PRODUCTION NO-GO**.
 
+## Write freeze implementation — PR #11, verified GitHub evidence 2026-12-11
+
+- [Draft PR #11](https://github.com/siraj83/rateme/pull/11) at `769e2727c3850de9d319620ffa297e92bcb38e10` is **stacked on #9**, not merged or deployed. [CI run 48746194409](https://github.com/siraj83/rateme/actions/runs/48746194409) concluded **success on that exact SHA**. PR reports plain `npm test` on Node 20 and 22 with 16 passed and two browser skips; isolated Chromium Sandbox run reportedly achieved 18/18 (PR body documents Node 22, operator separately reports both versions). npm audit/full production-only reportedly zero on PR branch.
+- Files changed: `migrations/005_write_freeze.sql`, `services/writeFreeze.js`, `server.js`, `db.js`, `services/adminService.js`, `test/launch.test.js`, `docs/write-freeze.md`, `docs/production-preflight.md`.
+- Migration `005_write_freeze.sql` establishes a **frozen-by-default** PostgreSQL shared gate; statement triggers protect `reviews`, `subscriptions`, `subscription_payment_operations` and `platform_activity_logs` (including TRUNCATE), and Express translates gate/DB availability failures to **503 `WRITE_FROZEN`** on protected routes. Operator-only `freeze_writes`, `import_legacy_payment` and `resume_writes` reconcile the ledger/current subscription/historical activity with independently approved manifests; app runtime must not be owner or `BYPASSRLS`.
+- In the supplied report, synthetic isolated PostgreSQL tests passed: 001–005/reapply 005, draining admitted writers, rejecting queued writes across two processes, unavailable state/pool connection, mismatch refusing resumption, and idempotent review/renewal after explicit reopen. **This is local/rehearsal evidence, not hosted Staging or live production acceptance.**
+- **Remaining hard gates:** hosted synthetic Staging rehearsal using actual restricted runtime role and real pooler/proxy network paths; authoritative privately handled historical payment-reference reconciliation; cutover ingress/write drain and operator-controlled reopen; independent review of trigger permissions and writer inventory; off-host backup/key custody, live bind/origin/TLS/DB-role checks, and an explicit signed-off go/no-go. Do NOT apply migration 005 to production before the authorized freeze/cutover procedure.
+- **Documentation discrepancy for review:** `docs/production-preflight.md` links to migration 005 but its original numbered release steps still describe applying only `001→004` and checking four ledger versions. Harmonize the runbook for `001→005`, including frozen-by-default and operator reconciliation, before staging sign-off.
+- **Do not confuse health with write readiness:** `/health` may return 200 while `WRITE_FROZEN` blocks writes. An approved release plan must explicitly verify both.
+
 ## Non-negotiable operating safeguards for Codex and reviewers
 - **Never** `git reset --hard`, `git clean -fd`, force push, bulk-stage via `git add -A` without explicit reviewed scope, modify dirty production checkout or overwrite unpublished work.
 - **Never** merge PR #1, deploy, restart PM2, change Nginx/prod credentials/roles, run live migrations or mutate production data without a distinct explicit owner approval.
@@ -75,11 +86,11 @@ Read first: [Production preflight](production-preflight.md) and [Launch reconcil
 - Codex chat in VS Code is **not automatically readable** by a separate ChatGPT web chat. Persist meaningful decisions, verified commands/results, blockers and next-step handoffs in project docs/issues/PRs (redacted), and cite stable revisions.
 
 ## Next actions in priority order (no implicit permission to perform prod changes)
-1. Implement/test deployable **write freeze + payment-reference reconciliation** in an isolated test-only worktree, with synthetic data and fail-closed evidence, especially missing/ambiguous historical references, old-client writes and background tasks. Create a separate Draft PR with tests if production code changes are needed.
-2. Prove candidate-version forward recovery, independent payment/review consistency and reliable operator-controlled reopen. Old `main@16daf888` binary is **not** an approved rollback path.
-3. Benchmark sandbox-enabled `/snap/bin/chromium` invoice concurrency 3/5/10 in a dedicated sufficiently sized environment, with queueing, hard timeout cancellation, memory caps and cleanup. Use concurrency=1 only as a temporary planning assumption.
-4. Review stacked PRs #7/#9 and production ingress/TLS/least-privilege credentials/backup custody. Keep checkout `2ecf882` and local modifications untouched; prepare a read-only, redacted cutover plan.
-5. Seek separate explicit owner go/no-go before any production mutation, merge of PR #1, PM2, Nginx, role/credential or database changes.
+1. Review PR #11 migration 005, permissions and fail-closed writer inventory locally; **update the production runbook to 001→005 and frozen-by-default** on a reviewable draft branch. No live migration.
+2. Prepare safe **synthetic hosted Staging** acceptance (not production) with actual restricted runtime identity and real connection-pooler behavior, operator-only freeze/resume, dual-instance drain, connection-loss recovery and 503 behavior. Execute only with existing staging authorization; no real customer data.
+3. Define an independent and privacy-preserving owner-approved historical reference attestation process; unresolved or conflicting references keep `WRITE_FROZEN` active. Do not infer completeness merely from exported DB rows.
+4. Benchmark sandbox-enabled `/snap/bin/chromium` invoice concurrency 3/5/10 in a dedicated sufficiently sized environment, with queueing, hard timeout cancellation, memory caps and cleanup. Use concurrency=1 only as a temporary planning assumption.
+5. Review stacked PRs #7/#9/#11, production ingress/TLS/least-privilege credentials/backup custody, and deployment/write-freeze cutover. Keep `2ecf882` unpublished changes untouched. Seek separate explicit owner approval before any production mutation, merge of PR #1, PM2, Nginx, role/credential or database changes.
 
 ## Session handoff template (copy into PR descriptions / redacted Codex handoffs)
 - Date/time (Libya); environment (local/staging/production-read-only); operator
