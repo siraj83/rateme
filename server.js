@@ -16,6 +16,7 @@ const writeFreeze = require('./services/writeFreeze');
 const platformSettingsService = require('./services/platformSettingsService');
 const { createInvoiceQueue, invoiceError } = require('./services/invoiceQueue');
 const { renderInvoice } = require('./services/invoiceRenderer');
+const invoiceResourceGuard = require('./services/invoiceResourceGuard');
 const invoiceQueue = createInvoiceQueue();
 const app = express();
 // الوثوق بـ Nginx المحلي فقط
@@ -2078,6 +2079,8 @@ app.get('/api/admin/subscriptions/:id/invoice', authenticateAdmin, async (req, r
             signal.throwIfAborted();
             const settings = await platformSettingsService.getSettings();
             signal.throwIfAborted();
+            if (process.env.NODE_ENV === 'production') await invoiceResourceGuard.requireInvoiceResources();
+            signal.throwIfAborted();
             const invoiceNo = (settings?.invoice_prefix || 'INV') + '-' +
                 new Date().getFullYear() + '-' + randomUUID();
             const invoice = await renderInvoice({
@@ -2097,6 +2100,7 @@ app.get('/api/admin/subscriptions/:id/invoice', authenticateAdmin, async (req, r
         if (res.destroyed || controller.signal.aborted) return;
         const status = error.status || 500;
         if (status === 503) res.set('Retry-After', '5');
+        res.set('X-Invoice-Error', status === 500 ? 'INVOICE_FAILED' : error.code);
         if (status === 500) console.error('Invoice generation failed:', error.code || error.name);
         res.set('Cache-Control', 'no-store').status(status).json({
             success: false,

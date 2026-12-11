@@ -520,6 +520,38 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
         return;
     }
 
+    if (process.env.FINAL_ACCEPTANCE_TLS_DIR) {
+        await t.test('production resource guard and browser interactions', async () => {
+            await require('./support/final-acceptance')({
+                app, api, admin, subscriptionId: subscription.id,
+                summary: () => summary(tenant.token)
+            });
+        });
+    }
+
+    await t.test('low invoice headroom returns a retryable 503 without stopping other APIs', async () => {
+        const guard = require('../services/invoiceResourceGuard');
+        const original = guard.requireInvoiceResources;
+        const originalNodeEnv = process.env.NODE_ENV;
+        process.env.NODE_ENV = 'production';
+        guard.requireInvoiceResources = async () => {
+            throw require('../services/invoiceQueue').invoiceError('INVOICE_RESOURCES_BUSY', 503);
+        };
+        try {
+            const response = await api(`/api/admin/subscriptions/${subscription.id}/invoice`, { token: admin });
+            assert.equal(response.status, 503);
+            assert.equal(response.json.code, 'INVOICE_RESOURCES_BUSY');
+            assert.equal(response.headers.get('retry-after'), '5');
+            assert.equal(response.headers.get('x-invoice-error'), 'INVOICE_RESOURCES_BUSY');
+            assert.equal((await api('/health')).status, 200);
+            assert.equal((await summary(tenant.token)).status, 200);
+        } finally {
+            guard.requireInvoiceResources = original;
+            if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+            else process.env.NODE_ENV = originalNodeEnv;
+        }
+    });
+
     await t.test('administrator can render an invoice with real Chromium', { skip: !process.env.CHROME_BIN }, async () => {
         const path = `/api/admin/subscriptions/${subscription.id}/invoice`;
         assert.equal((await api(path, { token: tenant.token })).status, 401);

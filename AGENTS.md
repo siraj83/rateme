@@ -17,3 +17,12 @@ Before any task, read `docs/project-continuity.md`, `docs/production-preflight.m
 The owner designated the existing project **Rate Me Staging** (`iuevrjambjlamvekryzd`) as entirely synthetic. Within that project the standing authorization covers scoped fixture creation, edits and cleanup, documented fixture corrections, approved migrations, dedicated test roles and simulated payment/security/performance tests. Use recoverable checkpoints, validate target identity, keep RLS/TLS/Write Freeze enabled, and scope fault injection away from shared connections and state. Run destructive database fixtures only on a disposable local database.
 
 A separately authenticated synthetic reviewer may simulate approval in Staging. Label it explicitly as simulated and keep the operator login distinct. Production financial evidence still requires independent human review. This authorization covers no production changes, paid or additional projects, or PR merges.
+
+
+### Owner classification of precommercial fixtures
+
+The owner confirmed that all currently stored Production and Staging data is synthetic and contains no real customer or financial operations. Treat the classification as applying to the current fixtures only. Production remains read-only until a separately authorized cutover; do not delete fixtures or alter the live service in advance. In an isolated rehearsal, a separate PostgreSQL reviewer login can simulate approval for these fixtures. Never treat that test approval as real finance evidence. Retain the independent human review and evidence procedure for future real payments. Do not weaken RLS, TLS, Write Freeze or the reconciliation functions.
+
+### Owner-approved VPS operating envelope
+
+Continue Clean Launch preparation with the existing VPS (2 logical cores, 1.92 GiB RAM, 4 GiB swap). A server upgrade is not a prerequisite. This owner decision is separate from capacity evidence. Keep one invoice-enabled process on the host, one active renderer, four waiting requests, 24 s queue wait and 12 s execution. Keep Chromium Sandbox enabled and use the resource-pressure guard to reject invoices temporarily while general API traffic remains available. Collect evidence during the authorized cutover. Avoid heavy jobs and backup overlap with invoice rendering. No live configuration, migration, cleanup, deployment or merge is authorized by this decision.
