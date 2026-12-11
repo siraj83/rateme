@@ -4,12 +4,17 @@ const { AsyncLocalStorage } = require('node:async_hooks');
 const { Pool } = require('pg');
 
 const pool = new Pool({
+  connectionTimeoutMillis: 5000,
   connectionString: process.env.DATABASE_URL,
   ssl: process.env.DATABASE_SSL === 'disable' ? false : {
     rejectUnauthorized: true,
     ...(process.env.DATABASE_CA_CERT ? { ca: process.env.DATABASE_CA_CERT } : {})
   }
 });
+pool.on('error', error => console.error('Idle database connection failed:', error.code));
+// pg reports transport errors to query promises, but a checked-out client can
+// also emit an error between queries when the pool's idle listener is detached.
+pool.on('connect', client => client.on('error', () => {}));
 const scope = new AsyncLocalStorage();
 const keys = ['scope', 'tenant', 'actor', 'phone', 'username', 'slug', 'product', 'branch', 'request', 'payment', 'target'];
 
@@ -53,7 +58,7 @@ async function connect() {
     query(sql, ...args) {
       return sql === 'BEGIN' ? begin(client, context) : client.query(sql, ...args);
     },
-    release: () => client.release()
+    release: discard => client.release(discard)
   };
 }
 

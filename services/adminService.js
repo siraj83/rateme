@@ -1,3 +1,4 @@
+const { guardSql } = require('./writeFreeze');
 const db = require('../db');
 
 async function getDashboardStats() {
@@ -228,8 +229,10 @@ async function updateSubscription(subscriptionId, data, adminId, pool = db) {
     }
 
     const client = await pool.connect();
+    let discard = false;
     try {
         await client.query('BEGIN');
+        await client.query(guardSql);
         const { rows: [locked] } = await client.query(
             "SELECT *, to_char(ends_at, 'YYYY-MM-DD') AS ends_at_date FROM subscriptions WHERE id = $1 FOR UPDATE", [subscriptionId]
         );
@@ -319,10 +322,10 @@ async function updateSubscription(subscriptionId, data, adminId, pool = db) {
         await client.query('COMMIT');
         return updated;
     } catch (error) {
-        await client.query('ROLLBACK');
+        try { await client.query('ROLLBACK'); } catch { discard = true; }
         throw error;
     } finally {
-        client.release();
+        client.release(discard);
     }
 }
 

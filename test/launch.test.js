@@ -216,6 +216,61 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
     await db.query(await readFile(require.resolve('../migrations/003_server_sessions.sql'), 'utf8'));
     const readinessMigration = await readFile(require.resolve('../migrations/004_session_readiness.sql'), 'utf8');
     await db.query(readinessMigration);
+    // Legacy reference was superseded before the payment ledger existed.
+    const {rows:[legacy]} = await db.query(`
+        WITH restaurant AS (INSERT INTO restaurants(name) VALUES ('Legacy fixture') RETURNING id),
+        plan AS (INSERT INTO plans (name) VALUES ('legacy') RETURNING id)
+        INSERT INTO subscriptions(restaurant_id, plan_id, status, payment_status, payment_reference)
+        SELECT restaurant.id, plan.id, 'active', 'paid', 'legacy-renew' FROM restaurant, plan
+        RETURNING *
+    `);
+    for (const reference of ['legacy-confirm', 'legacy-renew']) {
+        await db.query(`INSERT INTO platform_activity_logs (restaurant_id, action, new_value)
+            VALUES ($1, 'subscription_updated', $2)`,
+        [legacy.restaurant_id, JSON.stringify({...legacy, payment_reference: reference})]);
+    }
+    const freezeMigration = await readFile(require.resolve('../migrations/005_write_freeze.sql'), 'utf8');
+    await db.query(freezeMigration);
+    const rejectFrozen = {code: 'RM503'};
+    async function financialManifest() {
+        const {rows:[manifest]} = await db.query(`
+            SELECT
+                (SELECT coalesce(jsonb_agg(to_jsonb(op)), '[]')
+                 FROM (SELECT payment_reference, subscription_id, action, plan_id
+                       FROM subscription_payment_operations) AS op) AS operations,
+                (SELECT coalesce(jsonb_agg(to_jsonb(s)), '[]')
+                 FROM (SELECT id AS subscription_id, payment_reference, plan_id, status, payment_status, starts_at, ends_at
+                       FROM subscriptions WHERE payment_reference IS NOT NULL OR payment_status IN ('paid', 'refunded')) AS s) AS current
+        `, []);
+        return manifest;
+    }
+    const resume = ({operations, current}) => db.query(
+        'SELECT rateme_access.resume_writes($1, $2)', [JSON.stringify(operations), JSON.stringify(current)]);
+    const freeze = () => db.query('SELECT rateme_access.freeze_writes()');
+    const importLegacy = (reference, action, plan = legacy.plan_id) => db.query(
+        'SELECT rateme_access.import_legacy_payment($1, $2, $3, $4)', [reference, legacy.id, action, plan]);
+
+    await t.test('default freeze requires exact current and historical payment reconciliation', async () => {
+        await assert.rejects(db.query('DELETE FROM reviews WHERE false'), rejectFrozen);
+        await assert.rejects(resume(await financialManifest()), rejectFrozen);
+        await assert.rejects(importLegacy('no-evidence', 'confirm'), rejectFrozen);
+        await importLegacy('legacy-renew', 'renew');
+        // Latest state now has a ledger row, but the historical reference is still missing.
+        await assert.rejects(resume(await financialManifest()), rejectFrozen);
+        await importLegacy('legacy-confirm', 'confirm');
+        await importLegacy('legacy-confirm', 'confirm');
+        await assert.rejects(importLegacy('legacy-confirm', 'renew'), rejectFrozen);
+        const manifest = await financialManifest();
+        await assert.rejects(resume({...manifest, operations: manifest.operations.slice(1)}), rejectFrozen);
+        await assert.rejects(resume({...manifest, current: [{...manifest.current[0], payment_status:'refunded'}]}), rejectFrozen);
+        await assert.rejects(db.query('TRUNCATE reviews'), rejectFrozen);
+        await assert.rejects(db.query("INSERT INTO platform_activity_logs(action) VALUES ('unexpected')"), rejectFrozen);
+        await resume(manifest);
+        await db.query(freezeMigration);
+        await db.query('SELECT rateme_access.require_writes()');
+        assert.deepEqual(await financialManifest(), manifest);
+    });
+
     const runtimeUrl = new URL(url);
     runtimeUrl.username = 'rateme_http_test';
     runtimeUrl.password = 'isolated-http-fixture';
@@ -452,7 +507,7 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
         const renewal = { action: 'renew', payment_reference: 'test-renewal', plan_id: plan.id };
         const retries = await Promise.all(Array.from({ length: 20 }, () => update(subscription.id, renewal)));
         assert.ok(retries.every(result => result.status === 200 && Date.parse(result.json.subscription.ends_at) === +expected.end_date), JSON.stringify(retries[0]));
-        assert.equal((await db.query('SELECT * FROM subscription_payment_operations')).rowCount, 2);
+        assert.equal((await db.query("SELECT * FROM subscription_payment_operations WHERE payment_reference LIKE 'test-%'")).rowCount, 2);
         assert.equal((await update(subscription.id, { ...renewal, action: 'confirm' })).status, 409);
         for (const payment_status of ['refunded', 'failed', 'pending']) {
             assert.equal((await update(subscription.id, { status: 'active', payment_status })).status, 409);
@@ -485,5 +540,140 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
         assert.equal((await submit({ ...review, idempotency_key: stored.idempotency_key })).status, 200);
         assert.equal((await submit({ ...review, device_token: randomUUID() })).status, 200);
         assert.equal((await submit({ ...review, branch_id: otherBranch.id })).status, 404);
+    });
+
+    await t.test('freeze drains admitted transactions, rejects new writers and preserves replay after restart', async () => {
+        const productPath = `/api/products/${product.id}/reviews`;
+        const review = {
+            branch_id: branch.id, device_token: randomUUID(), idempotency_key: randomUUID(),
+            taste_rating: 5, presentation_rating: 4, price_rating: 3, customer_name: 'Freeze fixture'
+        };
+        const submit = body => api(productPath, {method:'POST', body});
+        const renewal = {action:'renew', payment_reference:'test-renewal', plan_id:plan.id};
+        const refund = {status:'suspended', payment_status:'refunded'};
+        const limited = new Pool({connectionString:runtimeUrl.toString()});
+        t.after(() => limited.end());
+
+        await assert.rejects(limited.query('SELECT rateme_access.freeze_writes()'), {code:'42501'});
+        await assert.rejects(limited.query("SELECT rateme_access.resume_writes('[]', '[]')"), {code:'42501'});
+        await assert.rejects(limited.query("SELECT rateme_access.import_legacy_payment('x', NULL, 'confirm', NULL)"), {code:'42501'});
+        await assert.rejects(limited.query('UPDATE rateme_access.write_freeze SET frozen=false'), {code:'42501'});
+
+        const admitted = await db.connect();
+        const operator = await db.connect();
+        const stale = await db.connect();
+        let pending;
+        try {
+            await stale.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+            await stale.query('SELECT payment_reference FROM subscriptions LIMIT 1');
+            await admitted.query('BEGIN');
+            const {rows:[row]} = await admitted.query(`
+                INSERT INTO reviews(product_id, branch_id, device_token, idempotency_key, rating,
+                                    taste_rating, presentation_rating, price_rating, customer_name, comment)
+                VALUES ($1, $2, $3, $4, 4, $5, $6, $7, $8, '') RETURNING id`,
+            [product.id, branch.id, review.device_token, review.idempotency_key, 5, 4, 3, review.customer_name]);
+            const {rows:[{pid}]} = await operator.query('SELECT pg_backend_pid() AS pid');
+            await operator.query("SET lock_timeout = '5s'");
+            pending = operator.query('SELECT rateme_access.freeze_writes()');
+            pending.catch(() => {});
+            const deadline = Date.now() + 3000;
+            for (;;) {
+                const {rows:[operatorState]} = await db.query(
+                    'SELECT wait_event_type FROM pg_stat_activity WHERE pid=$1', [pid]);
+                if (operatorState.wait_event_type === 'Lock') break;
+                assert.ok(Date.now() < deadline, 'operator did not wait for the admitted write');
+                await new Promise(resolve => setTimeout(resolve, 20));
+            }
+            const blocked = await Promise.all([submit(review), update(subscription.id, renewal), update(subscription.id, refund)]);
+            for (const response of blocked) {
+                assert.equal(response.status, 503);
+                assert.equal(response.json.code, 'WRITE_FROZEN');
+            }
+            // This is the already-admitted transaction, not a new writer.
+            await admitted.query("UPDATE reviews SET comment='' WHERE id=$1", [row.id]);
+            await admitted.query('COMMIT');
+            await pending;
+            await assert.rejects(stale.query('SELECT rateme_access.require_writes()'), rejectFrozen);
+        } finally {
+            await stale.query('ROLLBACK');
+            stale.release();
+            await admitted.query('ROLLBACK');
+            admitted.release();
+            try { await pending; } finally { operator.release(); }
+        }
+        const before = await financialManifest();
+        const countReviews = async () => (await db.query('SELECT count(*)::int AS n FROM reviews')).rows[0].n;
+        const reviewCount = await countReviews();
+        await assert.rejects(limited.query("UPDATE subscriptions SET payment_status='refunded' WHERE false"), rejectFrozen);
+        await assert.rejects(db.query('DELETE FROM branches WHERE id=$1', [branch.id]), rejectFrozen);
+        assert.equal((await api('/health')).status, 200);
+        assert.equal((await submit(review)).status, 503);
+        assert.equal((await api('/api/register', {method:'POST', skipCsrf:true})).status, 503);
+        assert.equal((await api(`/api/products/${product.id}`, {method:'DELETE'})).status, 503);
+        assert.deepEqual(await financialManifest(), before);
+        assert.equal(await countReviews(), reviewCount);
+
+        // A different Express process uses the same database gate.
+        const child = spawn(process.execPath, [require.resolve('../server')], {
+            env: {...process.env, PORT:'0', NODE_ENV:'production', APP_ORIGIN:'https://fixture.invalid', DOTENV_CONFIG_QUIET:'true'}
+        });
+        try {
+            const port = await new Promise((resolve, reject) => {
+                const timer = setTimeout(() => reject(new Error('Second instance did not start')), 6000);
+                child.once('exit', code => { clearTimeout(timer); reject(new Error('Second instance exited ' + code)); });
+                child.stdout.on('data', value => {
+                    const match = /listening on 127\.0\.0\.1:(\d+)/.exec(value);
+                    if (match) { clearTimeout(timer); resolve(match[1]); }
+                });
+            });
+            const request = () => fetch(`http://127.0.0.1:${port}${productPath}`, {
+                method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify(review)
+            });
+            assert.equal((await request()).status, 503);
+            await resume(before);
+            assert.equal((await request()).status, 200);
+        } finally {
+            if (child.exitCode === null && child.signalCode === null) {
+                const exited = once(child, 'exit');
+                child.kill();
+                await exited;
+            }
+        }
+        assert.equal((await update(subscription.id, renewal)).status, 200);
+        assert.equal(await countReviews(), reviewCount);
+        assert.deepEqual(await financialManifest(), before);
+
+        // Terminate a checked-out connection between queries. Its transport
+        // error must not crash the process or leave the connection reusable.
+        const leased = await require('../db').connect();
+        try {
+            await leased.query('BEGIN');
+            const {rows:[{pid}]} = await leased.query('SELECT pg_backend_pid() AS pid');
+            const {rows:[{terminated}]} = await db.query('SELECT pg_terminate_backend($1, 5000) AS terminated', [pid]);
+            assert.equal(terminated, true);
+            await assert.rejects(leased.query('SELECT 1'));
+        } finally {
+            leased.release(true);
+        }
+
+        await db.query('ALTER ROLE rateme_http_test NOLOGIN');
+        try {
+            await db.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename='rateme_http_test'");
+            const unavailable = await submit({...review, device_token:randomUUID(), idempotency_key:randomUUID()});
+            assert.equal(unavailable.status, 503);
+            assert.equal(unavailable.json.code, 'WRITE_FROZEN');
+            assert.deepEqual(await financialManifest(), before);
+            assert.equal(await countReviews(), reviewCount);
+        } finally {
+            await db.query('ALTER ROLE rateme_http_test LOGIN');
+        }
+        await db.query('DELETE FROM rateme_access.write_freeze');
+        assert.equal((await submit(review)).status, 503);
+        await db.query(freezeMigration);
+        assert.equal((await submit(review)).status, 503);
+        await resume(before);
+        assert.equal((await submit(review)).status, 200);
+        assert.equal(await countReviews(), reviewCount);
+        assert.deepEqual(await financialManifest(), before);
     });
 });
