@@ -629,14 +629,22 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
         )).rows[0].count;
         const before = await reviewCount();
         assert.ok(before > 0);
-        const { rows: [previous] } = await db.query('SELECT ends_at FROM subscriptions WHERE id = $1', [subscription.id]);
+        const { rows: [previous] } = await db.query(
+            'SELECT status, payment_status, ends_at FROM subscriptions WHERE id = $1', [subscription.id]
+        );
         try {
-            await db.query("UPDATE subscriptions SET ends_at = LOCALTIMESTAMP + INTERVAL '1 day' WHERE id = $1", [subscription.id]);
+            await db.query(
+                "UPDATE subscriptions SET status = 'active', payment_status = 'paid', ends_at = LOCALTIMESTAMP + INTERVAL '1 day' WHERE id = $1",
+                [subscription.id]
+            );
             const response = await api(`/api/products/${product.id}`, { method: 'DELETE', token: tenant.token });
             assert.equal(response.status, 409);
             assert.equal(await reviewCount(), before);
         } finally {
-            await db.query('UPDATE subscriptions SET ends_at = $1 WHERE id = $2', [previous.ends_at, subscription.id]);
+            await db.query(
+                'UPDATE subscriptions SET status = $1, payment_status = $2, ends_at = $3 WHERE id = $4',
+                [previous.status, previous.payment_status, previous.ends_at, subscription.id]
+            );
         }
     });
 
