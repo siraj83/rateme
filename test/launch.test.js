@@ -211,6 +211,8 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
         DO $$ BEGIN CREATE ROLE rateme_http_test LOGIN PASSWORD 'isolated-http-fixture' NOBYPASSRLS;
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         GRANT rateme_runtime TO rateme_http_test;
+        DO $$ BEGIN CREATE ROLE rateme_evidence_test LOGIN PASSWORD 'isolated-reviewer-fixture' NOBYPASSRLS;
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
     `);
     await db.query(await readFile(require.resolve('../migrations/002_runtime_rls.sql'), 'utf8'));
     await db.query(await readFile(require.resolve('../migrations/003_server_sessions.sql'), 'utf8'));
@@ -231,6 +233,14 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
     }
     const freezeMigration = await readFile(require.resolve('../migrations/005_write_freeze.sql'), 'utf8');
     await db.query(freezeMigration);
+    await db.query(`GRANT USAGE ON SCHEMA rateme_access TO rateme_evidence_test;
+        GRANT EXECUTE ON FUNCTION rateme_access.approve_write_reconciliation(jsonb, jsonb, text, text)
+        TO rateme_evidence_test`);
+    const evidenceUrl = new URL(url);
+    evidenceUrl.username = 'rateme_evidence_test';
+    evidenceUrl.password = 'isolated-reviewer-fixture';
+    const reviewer = new Pool({connectionString:evidenceUrl.toString()});
+    t.after(() => reviewer.end());
     const rejectFrozen = {code: 'RM503'};
     async function financialManifest() {
         const {rows:[manifest]} = await db.query(`
@@ -246,6 +256,9 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
     }
     const resume = ({operations, current}) => db.query(
         'SELECT rateme_access.resume_writes($1, $2)', [JSON.stringify(operations), JSON.stringify(current)]);
+    const approve = ({operations, current}, actor = reviewer, evidenceRef = 'receipt-fixtures/test-case') =>
+        actor.query('SELECT rateme_access.approve_write_reconciliation($1, $2, $3, $4)',
+            [JSON.stringify(operations), JSON.stringify(current), 'a'.repeat(64), evidenceRef]);
     const freeze = () => db.query('SELECT rateme_access.freeze_writes()');
     const importLegacy = (reference, action, plan = legacy.plan_id) => db.query(
         'SELECT rateme_access.import_legacy_payment($1, $2, $3, $4)', [reference, legacy.id, action, plan]);
@@ -253,18 +266,34 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
     await t.test('default freeze requires exact current and historical payment reconciliation', async () => {
         await assert.rejects(db.query('DELETE FROM reviews WHERE false'), rejectFrozen);
         await assert.rejects(resume(await financialManifest()), rejectFrozen);
+        const unapproved = await financialManifest();
+        await assert.rejects(approve(unapproved, reviewer, 'db-export/only'), rejectFrozen);
+        await approve(unapproved, db);
+        await assert.rejects(resume(unapproved), /Independent approval/);
+        await freeze();
+        await assert.rejects(resume(unapproved), /Independent approval/);
         await assert.rejects(importLegacy('no-evidence', 'confirm'), rejectFrozen);
+        await assert.rejects(importLegacy('legacy-renew', 'renew', randomUUID()), rejectFrozen);
         await importLegacy('legacy-renew', 'renew');
         // Latest state now has a ledger row, but the historical reference is still missing.
-        await assert.rejects(resume(await financialManifest()), rejectFrozen);
+        const incomplete = await financialManifest();
+        await approve(incomplete);
+        await assert.rejects(resume(incomplete), /Unreconciled current or historical/);
         await importLegacy('legacy-confirm', 'confirm');
         await importLegacy('legacy-confirm', 'confirm');
         await assert.rejects(importLegacy('legacy-confirm', 'renew'), rejectFrozen);
         const manifest = await financialManifest();
         await assert.rejects(resume({...manifest, operations: manifest.operations.slice(1)}), rejectFrozen);
-        await assert.rejects(resume({...manifest, current: [{...manifest.current[0], payment_status:'refunded'}]}), rejectFrozen);
+        const wrongStatus = {...manifest, current: [{...manifest.current[0], payment_status:'refunded'}]};
+        await assert.rejects(resume(wrongStatus), /Independent approval/);
+        await approve(wrongStatus);
+        await assert.rejects(resume(wrongStatus), /manifest differs/);
+        const wrongSubscription = {...manifest, operations: manifest.operations.map(op => ({...op, subscription_id:randomUUID()}))};
+        await approve(wrongSubscription);
+        await assert.rejects(resume(wrongSubscription), /manifest differs/);
         await assert.rejects(db.query('TRUNCATE reviews'), rejectFrozen);
         await assert.rejects(db.query("INSERT INTO platform_activity_logs(action) VALUES ('unexpected')"), rejectFrozen);
+        await approve(manifest);
         await resume(manifest);
         await db.query(freezeMigration);
         await db.query('SELECT rateme_access.require_writes()');
@@ -272,6 +301,10 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
     });
 
     const runtimeUrl = new URL(url);
+    if (process.env.TEST_PGBOUNCER_PORT) {
+        assert.match(process.env.TEST_PGBOUNCER_PORT, /^[0-9]{1,5}$/);
+        runtimeUrl.port = process.env.TEST_PGBOUNCER_PORT;
+    }
     runtimeUrl.username = 'rateme_http_test';
     runtimeUrl.password = 'isolated-http-fixture';
     process.env.DATABASE_URL = runtimeUrl.toString();
@@ -518,7 +551,7 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
     });
 
     await t.test('expired subscription stays visible, blocks tenant writes, and still accepts public reviews', async () => {
-        await db.query("UPDATE subscriptions SET status = 'active', payment_status = 'paid', ends_at = LOCALTIMESTAMP - INTERVAL '1 day' WHERE id = $1", [subscription.id]);
+        await db.query("UPDATE subscriptions SET status = 'active', ends_at = LOCALTIMESTAMP - INTERVAL '1 day' WHERE id = $1", [subscription.id]);
         const expired = await summary(tenant.token);
         assert.equal(expired.status, 200);
         assert.equal(expired.json.subscription.status, 'expired');
@@ -555,11 +588,16 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
         t.after(() => limited.end());
 
         await assert.rejects(limited.query('SELECT rateme_access.freeze_writes()'), {code:'42501'});
+        await assert.rejects(limited.query("SELECT rateme_access.approve_write_reconciliation('[]', '[]', NULL, NULL)"), {code:'42501'});
         await assert.rejects(limited.query("SELECT rateme_access.resume_writes('[]', '[]')"), {code:'42501'});
         await assert.rejects(limited.query("SELECT rateme_access.import_legacy_payment('x', NULL, 'confirm', NULL)"), {code:'42501'});
         await assert.rejects(limited.query('UPDATE rateme_access.write_freeze SET frozen=false'), {code:'42501'});
 
-        const admitted = await db.connect();
+        const appDb = require('../db');
+        const admitted = await appDb.withContext({scope:'review', product:product.id,
+            branch:branch.id, request:review.idempotency_key}, () => appDb.connect());
+        await assert.rejects(reviewer.query("SELECT rateme_access.resume_writes('[]','[]')"), {code:'42501'});
+        await assert.rejects(limited.query('SELECT * FROM rateme_access.write_freeze_approvals'), {code:'42501'});
         const operator = await db.connect();
         const stale = await db.connect();
         let pending;
@@ -567,11 +605,11 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
             await stale.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
             await stale.query('SELECT payment_reference FROM subscriptions LIMIT 1');
             await admitted.query('BEGIN');
-            const {rows:[row]} = await admitted.query(`
+            assert.equal((await admitted.query(`
                 INSERT INTO reviews(product_id, branch_id, device_token, idempotency_key, rating,
                                     taste_rating, presentation_rating, price_rating, customer_name, comment)
                 VALUES ($1, $2, $3, $4, 4, $5, $6, $7, $8, '') RETURNING id`,
-            [product.id, branch.id, review.device_token, review.idempotency_key, 5, 4, 3, review.customer_name]);
+            [product.id, branch.id, review.device_token, review.idempotency_key, 5, 4, 3, review.customer_name])).rowCount,1);
             const {rows:[{pid}]} = await operator.query('SELECT pg_backend_pid() AS pid');
             await operator.query("SET lock_timeout = '5s'");
             pending = operator.query('SELECT rateme_access.freeze_writes()');
@@ -590,7 +628,7 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
                 assert.equal(response.json.code, 'WRITE_FROZEN');
             }
             // This is the already-admitted transaction, not a new writer.
-            await admitted.query("UPDATE reviews SET comment='' WHERE id=$1", [row.id]);
+            await admitted.query('SELECT rateme_access.require_writes()');
             await admitted.query('COMMIT');
             await pending;
             await assert.rejects(stale.query('SELECT rateme_access.require_writes()'), rejectFrozen);
@@ -630,6 +668,20 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
                 method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify(review)
             });
             assert.equal((await request()).status, 503);
+            await approve(before);
+            const disconnected = await db.connect();
+            disconnected.on('error', () => {});
+            try {
+                await disconnected.query('BEGIN');
+                const {rows:[{pid}]} = await disconnected.query('SELECT pg_backend_pid() AS pid');
+                await disconnected.query('SELECT rateme_access.resume_writes($1,$2)',
+                    [JSON.stringify(before.operations), JSON.stringify(before.current)]);
+                assert.equal((await request()).status, 503);
+                assert.equal((await db.query('SELECT pg_terminate_backend($1,5000) AS killed',[pid])).rows[0].killed,true);
+            } finally {
+                disconnected.release(true);
+            }
+            assert.equal((await request()).status, 503);
             await resume(before);
             assert.equal((await request()).status, 200);
         } finally {
@@ -640,6 +692,7 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
             }
         }
         assert.equal((await update(subscription.id, renewal)).status, 200);
+        assert.equal((await update(subscription.id, {...renewal, action:'confirm', payment_reference:'test-payment'})).status, 200);
         assert.equal(await countReviews(), reviewCount);
         assert.deepEqual(await financialManifest(), before);
 
@@ -667,13 +720,33 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
         } finally {
             await db.query('ALTER ROLE rateme_http_test LOGIN');
         }
+        // Transaction poolers back off after a failed backend login.
+        // Wait on read-only health before testing fault states separately.
+        const recoveryDeadline = Date.now() + 30000;
+        for (;;) {
+            const ready = await api('/health');
+            if (ready.status === 200) break;
+            assert.equal(ready.status, 503);
+            assert.ok(Date.now() < recoveryDeadline, 'runtime did not recover after login was restored');
+            await new Promise(resolve => setTimeout(resolve, 750));
+        }
         await db.query('DELETE FROM rateme_access.write_freeze');
         assert.equal((await submit(review)).status, 503);
         await db.query(freezeMigration);
         assert.equal((await submit(review)).status, 503);
+        await approve(before);
         await resume(before);
         assert.equal((await submit(review)).status, 200);
         assert.equal(await countReviews(), reviewCount);
         assert.deepEqual(await financialManifest(), before);
+
+        // Even an approved manifest cannot waive an unexplained conflict
+        // between a subscription and the last recorded payment status.
+        await db.query("UPDATE subscriptions SET payment_status='paid' WHERE id=$1",[subscription.id]);
+        await freeze();
+        const conflicting = await financialManifest();
+        await approve(conflicting);
+        await assert.rejects(resume(conflicting), /differs from latest activity/);
+        assert.equal((await submit(review)).status, 503);
     });
 });

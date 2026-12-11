@@ -12,7 +12,7 @@ function unavailable(res) {
 
 async function requireOpen(_req, res, next) {
     try {
-        await db.query(guardSql);
+        await db.checkWriteGate(guardSql);
     } catch (error) {
         if (error.code !== 'RM503') console.error('Write gate unavailable:', error.code);
         return unavailable(res);

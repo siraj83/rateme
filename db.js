@@ -51,6 +51,19 @@ async function query(...args) {
   }
 }
 
+async function checkWriteGate(sql) {
+  const client = await pool.connect();
+  let discard = false;
+  try {
+    await client.query({ text: sql, query_timeout: 5000 });
+  } catch (error) {
+    discard = error.code !== 'RM503';
+    throw error;
+  } finally {
+    client.release(discard);
+  }
+}
+
 async function connect() {
   const context = scope.getStore();
   const client = await pool.connect();
@@ -62,4 +75,4 @@ async function connect() {
   };
 }
 
-module.exports = { query, connect, withContext, end: () => pool.end() };
+module.exports = { query, connect, checkWriteGate, withContext, end: () => pool.end() };
