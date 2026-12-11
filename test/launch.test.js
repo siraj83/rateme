@@ -126,8 +126,12 @@ test('Chromium renders untrusted labels literally and blocks executable URLs', {
     const browser = await require('playwright-core').chromium.launch({ executablePath:process.env.CHROME_BIN });
     t.after(() => browser.close());
     const page = await browser.newPage();
-    await page.goto('http://127.0.0.1').catch(() => {});
-    await page.setContent('<main id="target"></main>');
+    const fixture = 'https://browser-fixture.invalid/';
+    await page.route(fixture, route => route.fulfill({
+        contentType: 'text/html',
+        body: '<main id="target"></main>'
+    }));
+    await page.goto(fixture);
     await page.addScriptTag({ path:require.resolve('../assets/js/common/markup.js') });
     const result = await page.evaluate(() => {
         const text = '<img src=x onerror="window.executed=true">';
