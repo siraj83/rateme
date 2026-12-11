@@ -97,6 +97,13 @@ Read first: [Production preflight](production-preflight.md) and [Launch reconcil
 - **NEXT:** explicitly approve a *separate disposable synthetic scope* (new isolated project preferred over unverified shared Staging), verify cost/quota and exact permission boundary, provision separate reviewer/operator identities privately, test provider TLS/pooler and 001–005 using two Express instances on only the approved target. The local destructive suite must never be run against an unapproved shared project.
 - **Production remains NO-GO**, independent evidence for real historic payment references and release gates still outstanding.
 
+## Owner-approved reuse of existing Staging — 2026-12-11
+
+- Owner confirmed that **Rate Me Staging** is for experiments; no third Supabase project should be created just for this test, as the free-plan active-project quota is constrained. [Issue #6 decision log](https://github.com/siraj83/rateme/issues/6#issuecomment-7617220313).
+- Connected Supabase tool read-only inspection: Staging `iuevrjambjlamvekryzd` ACTIVE_HEALTHY, PostgreSQL 17.12; current **nonempty** state includes 11 restaurants, 7 reviews, 10 payment operation rows and 17 session rows (table counts only). `storage.objects` is empty at time of check; application migrations **001–004**, no 005. Existing records and roles must not be discarded blindly.
+- Next: create and verify **private recoverable Staging backup** (including database, current roles/config and Storage if applicable), inventory dependencies and isolate synthetic fixtures; then perform **scoped provider-hosted test** on this existing Staging under separately authorized restricted runtime, migration operator and evidence reviewer, using actual TLS and transaction pooler and two Express processes. Do not run the locally destructive fixture suite against existing nonempty shared state or wipe existing test rows indiscriminately. No Supabase mutation was done in this verification.
+- The owner's Staging-purpose confirmation does **not** authorize changes to production, broad staging resets, deletion of existing records, or PR merges. Production remains NO-GO until separate release gates pass.
+
 ## Non-negotiable operating safeguards for Codex and reviewers
 - **Never** `git reset --hard`, `git clean -fd`, force push, bulk-stage via `git add -A` without explicit reviewed scope, modify dirty production checkout or overwrite unpublished work.
 - **Never** merge PR #1, deploy, restart PM2, change Nginx/prod credentials/roles, run live migrations or mutate production data without a distinct explicit owner approval.
@@ -105,7 +112,7 @@ Read first: [Production preflight](production-preflight.md) and [Launch reconcil
 - Codex chat in VS Code is **not automatically readable** by a separate ChatGPT web chat. Persist meaningful decisions, verified commands/results, blockers and next-step handoffs in project docs/issues/PRs (redacted), and cite stable revisions.
 
 ## Next actions in priority order (no implicit permission to perform prod changes)
-1. **Owner approval required:** do not use current Rate Me Staging for destructive acceptance because disposability/synthetic-only scope is unverified. Approve a new isolated disposable synthetic environment (or demonstrate safe isolation), scoped cleanup and separate operator/reviewer credentials, including cost/quota considerations. Meanwhile only perform read-only planning.
+1. **Use existing Rate Me Staging as owner-approved test environment** (no third project). Because it is nonempty, make and verify a private recoverable backup, inventory current test data/dependencies and design scoped synthetic fixtures; do not reset the database or run destructive fault injection indiscriminately.
 2. Rehearse the exact PR #12 tree on approved hosted Staging with real provider TLS/transaction pooler, distinct restricted runtime/operator/reviewer identities, two Express processes, 001–005, default freeze and independently attested finance manifests. Execute destructive fault injection only in a dedicated disposable cluster.
 3. Confirm real historic payment evidence provenance, separate reviewer identity custody and complete independent reconciliation before any production reopen. DB exports alone are insufficient.
 4. Benchmark sandbox-enabled Chromium PDF concurrency 3/5/10 on a sufficiently sized isolated host, with queue, abort, memory and cleanup checks; concurrency=1 and 12s remain provisional.
