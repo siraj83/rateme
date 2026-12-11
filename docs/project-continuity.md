@@ -142,3 +142,14 @@ Read first: [Production preflight](production-preflight.md) and [Launch reconcil
 - Changed paths / PR IDs and tests actually run with links
 - Outcomes: VERIFIED / FAILED / PENDING / BLOCKED
 - Security/deployment implications, rollback plan and **single next safe action**
+
+
+## Latest hosted Supabase Staging acceptance — 2026-12-11 UTC
+
+This entry supersedes the earlier Staging blockers above. The owner confirmed all data in Rate Me Staging (`iuevrjambjlamvekryzd`) is synthetic and authorized scoped fixture changes, approved migrations, dedicated testing roles, synthetic payment operations and security/performance acceptance. The authorization applies only to this existing project. Keep the production human independent-review requirement for real finance. No merge, deployment, or production change is authorized.
+
+- **PASS for hosted acceptance. Production NO-GO.** Candidate [PR #12](https://github.com/siraj83/rateme/pull/12) at `4af7a50f20086fe2ddf3847ee900ff3c6fa8444f`; [candidate CI](https://github.com/siraj83/rateme/actions/runs/48751925594).
+- Encrypted backup hashes and all 54 table fingerprints matched before execution. The expired synthetic fixture matched prior acceptance scripts. Only its payment status changed from `paid` to `pending`, without manufacturing a payment reference. Migration 005 and the correction committed together. All five version entries were present and four ALWAYS triggers enforced frozen-by-default.
+- The existing restricted, non-BYPASSRLS Runtime used Supavisor transaction mode on port 6543. A separate Staging Operator and synthetic Evidence Reviewer used verified TLS 1.3. Each had its own database login and function grants. An archive-derived expectation of ten historical synthetic ledger entries and five current payment states matched the hosted database; it serves as a test checkpoint, not independent financial documentation. The simulated approval and newly generated synthetic test references are excluded from production evidence.
+- Two Express processes ran the same candidate against hosted Staging. Both returned `503 WRITE_FROZEN` during the freeze. An admitted transaction completed before freeze took effect, new requests were denied, and stale or altered reconciliation approvals were rejected. A separately isolated unreachable endpoint also returned 503.
+- Secure sessions, CSRF and Origin rejection, tenant isolation, repeat review/confirm/renew requests, logout replay denial and Arabic invoice PDF generation with Chromium Sandbox passed. After the tests, Staging was explicitly frozen again and both app instances confirmed 503. Fixture records related to the two synthetic payment ledger entries were retained for reconciliation. Fingerprint comparison preserved all 81 prior rows in the eight application-domain tables after the approved one-field correction. The ledger ended with twelve entries and zero unmatched current payment references.
