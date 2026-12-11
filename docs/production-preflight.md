@@ -38,6 +38,8 @@ With Codex through authorized Remote-SSH, **read-only**:
 
 ## 4. Post-reconciliation release gate (not executed here)
 
+For a release that includes migration 005, use the [write freeze cutover procedure](write-freeze.md) to drain writes and verify financial reconciliation before reopening ingress.
+
 - Reconfirm the exact `launch/readiness` SHA, GitHub Actions PASS, and hosted Staging app/Chromium/Storage acceptance on the **same application-code tree**. Documentation-only changes do not require duplicating every browser flow, but preserve the prior evidence and run targeted smoke checks.
 - Use a maintenance window **only after explicit go/no-go**. Quiesce writes or use an approved consistency strategy; take a point-in-time backup and capture checkpoints. Provision non-bypass runtime credentials and migrator role; apply **only missing** reviewed migrations in order `001→002→003→004`, with group `rateme_runtime` provisioned before 002. All four versions must appear in `rateme_schema_migrations`.
 - Check real `rateme_access.sessions` restricted-role reads, readiness canary (non-authenticating), `/health` 200, authenticated admin/restaurant login and logout/CSRF, public reviews and payment lifecycle; verify Storage upload / owner-scoped delete without deleting customer objects.

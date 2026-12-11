@@ -11,6 +11,7 @@ const multer = require('multer');
 const { createClient } = require('@supabase/supabase-js');
 const subscriptionService = require('./services/subscriptionService');
 const adminService = require('./services/adminService');
+const writeFreeze = require('./services/writeFreeze');
 const platformSettingsService = require('./services/platformSettingsService');
 const generateInvoiceTemplate = require('./templates/pdf/invoiceTemplate');
 const { chromium } = require('playwright-core');
@@ -434,7 +435,7 @@ app.get('/api/admin/plans', authenticateAdmin, async (req, res) => {
 });
 
 
-app.put('/api/admin/subscriptions/:id', authenticateAdmin, async (req, res) => {
+app.put('/api/admin/subscriptions/:id', writeFreeze.requireOpen, authenticateAdmin, async (req, res) => {
     try {
         const subscription = await adminService.updateSubscription(
             req.params.id,
@@ -455,6 +456,7 @@ app.put('/api/admin/subscriptions/:id', authenticateAdmin, async (req, res) => {
         });
 
     } catch (error) {
+        if (writeFreeze.isUnavailable(error)) return writeFreeze.unavailable(res);
         if (error.status) return res.status(error.status).json({ success: false, message: error.message });
         console.error('Subscription update failed:', error.code);
         res.status(500).json({ success: false, message: 'تعذّر تحديث الاشتراك.' });
@@ -764,7 +766,7 @@ app.put('/api/products/:id', authenticate, requireActiveSubscription, async (req
     }
 });
 
-app.delete('/api/products/:id', authenticate, requireActiveSubscription, async (req, res) => {
+app.delete('/api/products/:id', writeFreeze.requireOpen, authenticate, requireActiveSubscription, async (req, res) => {
     try {
         const result = await db.query(
             `
@@ -791,6 +793,7 @@ app.delete('/api/products/:id', authenticate, requireActiveSubscription, async (
         });
 
     } catch (error) {
+        if (writeFreeze.isUnavailable(error)) return writeFreeze.unavailable(res);
         console.error(error);
         res.status(500).json({
             success: false,
@@ -922,7 +925,7 @@ function requireReviewBrowser(req, res, next) {
     next();
 }
 
-app.post('/api/products/:id/reviews', requireReviewBrowser, reviewLimiter, async (req, res) => {
+app.post('/api/products/:id/reviews', requireReviewBrowser, reviewLimiter, writeFreeze.requireOpen, async (req, res) => {
     try {
         const outcome = await db.withContext({
             scope: 'review',
@@ -941,6 +944,7 @@ app.post('/api/products/:id/reviews', requireReviewBrowser, reviewLimiter, async
         const [status, message] = failures[outcome];
         res.status(status).json({ success: false, message });
     } catch (error) {
+        if (writeFreeze.isUnavailable(error)) return writeFreeze.unavailable(res);
         if (['22007', '22008'].includes(error.code)) {
             return res.status(400).json({ success: false, message: 'تاريخ الزيارة غير صالح.' });
         }
@@ -1457,13 +1461,13 @@ app.post('/api/upload-image', authenticate, requireActiveSubscription, handleIma
 });
 
 // Register
-app.post('/api/register', registerLimiter, sessions.protect('guest'), (req, _res, next) => {
+app.post('/api/register', registerLimiter, writeFreeze.requireOpen, sessions.protect('guest'), (req, _res, next) => {
     req.registrationId = randomUUID();
     db.withContext({ scope: 'register', tenant: req.registrationId,
         phone: typeof req.body?.phone === 'string' ? req.body.phone : '' }, next);
 }, async (req, res) => {
-    const client = await db.connect();
-
+    let client;
+    let discard = false;
     try {
         const {
             restaurant_name,
@@ -1482,7 +1486,10 @@ app.post('/api/register', registerLimiter, sessions.protect('guest'), (req, _res
 
         const selectedPlanName = plan_name || 'basic';
 
+        const passwordHash = await bcrypt.hash(password, 10);
+        client = await db.connect();
         await client.query('BEGIN');
+        await client.query(writeFreeze.guardSql);
 
         const existingUser = await client.query(
             `
@@ -1545,8 +1552,6 @@ app.post('/api/register', registerLimiter, sessions.protect('guest'), (req, _res
         );
 
         const restaurant = restaurantResult.rows[0];
-
-        const passwordHash = await bcrypt.hash(password, 10);
 
         const mainBranchSlug = await createUniqueBranchSlug(
             client,
@@ -1621,7 +1626,8 @@ app.post('/api/register', registerLimiter, sessions.protect('guest'), (req, _res
         res.json({ success: true, user: identity });
 
     } catch (error) {
-        await client.query('ROLLBACK');
+        try { await client?.query('ROLLBACK'); } catch { discard = true; }
+        if (writeFreeze.isUnavailable(error)) return writeFreeze.unavailable(res);
 
         console.error(error);
 
@@ -1631,7 +1637,7 @@ app.post('/api/register', registerLimiter, sessions.protect('guest'), (req, _res
         });
 
     } finally {
-        client.release();
+        client?.release(discard);
     }
 });
 
@@ -1791,11 +1797,13 @@ app.put('/api/branches/:id', authenticate, requireActiveSubscription, async (req
     }
 });
 
-app.delete('/api/branches/:id', authenticate, requireActiveSubscription, async (req, res) => {
-    const client = await db.connect();
-
+app.delete('/api/branches/:id', writeFreeze.requireOpen, authenticate, requireActiveSubscription, async (req, res) => {
+    let client;
+    let discard = false;
     try {
+        client = await db.connect();
         await client.query('BEGIN');
+        await client.query(writeFreeze.guardSql);
 
         const branchResult = await client.query(
             `
@@ -1888,7 +1896,8 @@ app.delete('/api/branches/:id', authenticate, requireActiveSubscription, async (
         });
 
     } catch (error) {
-        await client.query('ROLLBACK');
+        try { await client?.query('ROLLBACK'); } catch { discard = true; }
+        if (writeFreeze.isUnavailable(error)) return writeFreeze.unavailable(res);
 
         console.error('Delete branch error:', error);
 
@@ -1898,7 +1907,7 @@ app.delete('/api/branches/:id', authenticate, requireActiveSubscription, async (
         });
 
     } finally {
-        client.release();
+        client?.release(discard);
     }
 });
 
