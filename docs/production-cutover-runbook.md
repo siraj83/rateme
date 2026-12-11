@@ -70,3 +70,27 @@ All existing Production and Staging records are owner-confirmed synthetic. No re
 Both data paths applied 001–005 under migration ownership, proved frozen default, denied runtime and unapproved reopening, simulated approval using a different test login, reopened, and deliberately refroze. In isolated Nginx/PM2, two fixture upstreams routed traffic over loopback and only the invoice process was enabled; the alternative case/trailing-slash invoice URL mapped to the same worker and the API worker rejected it. Require both upstreams' readiness before switching ingress. No live load or configuration change was performed.
 
 Before a commercial launch, compare the fresh restore fingerprints for designated settings/brand assets against the allowlist, confirm expected cutover counts and session invalidation, and validate single-worker memory headroom, verified TLS and external port denial. Assign production evidence reviewer only when handling real finance. This clarification closes the missing-real-receipt blocker for fixture corrections, not production approval.
+
+## Existing VPS decision and resource controls
+
+The owner selected the current 2 logical cores, 1.92 GiB RAM and 4 GiB swap. A VPS upgrade is not required to continue Clean Launch. **Actual production stability remains a cutover verification**, with no production load rehearsal or configuration change implied.
+
+| Role / step | Action | Verification and expected outcome | Stop condition |
+| --- | --- | --- | --- |
+| Operator / preflight | Pin the approved candidate and configure one loopback invoice-enabled PM2 process, with every general API process explicitly disabled for invoices. Keep the existing queue and timeout limits. Drain and stop an existing invoice worker before switching. | Count exactly one online enabled worker, check disabled-worker 503 and verify direct external backend ingress is blocked. Keep the 45 s proposed Nginx read timeout. | More than one enabled process, direct public port access, missing Sandbox, or a mismatched artifact. |
+| Operator / resource gate | Before launching Chromium in production, check Linux `MemAvailable` plus finite cgroup v2 memory headroom, host/service CPU PSI and host full memory PSI. The provisional thresholds are 850 MiB available, CPU some avg10 below 80% and memory full avg10 below 10%. | A busy or unreadable sample yields retryable `503 INVOICE_RESOURCES_BUSY` without affecting health or authenticated API reads. No resource guard changes queue capacity or either deadline. Confirm admission on a safe live sample and a controlled approved invoice during cutover. | Telemetry unavailable, repeated healthy-service invoice deferrals, unstable memory/swap, or an invoice worker interfering with API availability. Keep invoice routing paused while assessing. |
+| Operator / monitoring | Track host RAM available, host/load and cgroup CPU PSI, memory PSI, swap used and swap-in/out deltas, service RSS/cgroup usage, OOM events, general API latency, and invoice 503/504. Log the upstream `X-Invoice-Error` code separately from the status and duration. | Baseline before starting the worker, check during the limited synthetic probe and throughout the first monitored window. Separate `INVOICE_RESOURCES_BUSY`, `INVOICE_DISABLED`, queue-full/expiry and execution timeout. A bounded rejection can protect the host; repeated rejections need diagnosis. | OOM kill increment, sustained swap I/O with declining headroom, persistent resource 503/504, or general API regression. Close invoice ingress and preserve logs without broad service changes. |
+| Backup custodian / maintenance | Quiesce invoice ingress, let the worker drain, and schedule encrypted backup/restore or other CPU-heavy jobs outside invoice activity. Keep the general API available when appropriate. | No active Chromium jobs before starting the heavy work; checkpoint artifacts verified. Restore invoice traffic only after maintenance and a safe sample. | An active job cannot drain, or the maintenance operation threatens normal service. |
+| Release owner / approval | Re-run only the affected behavior checks against the pinned package, confirm legacy fixture preservation/exclusion manifest, verify the new off-host restore checkpoint and approve the Clean Launch scope. | Complete evidence for app workflows, gated finance rehearsal, ingress and stable host operation. | Unapproved cleanup, unreadable backup, unsafe ingress, unstable resources or lack of operational owner. |
+
+Example read-only observations for an authorized operator (replace PID with the verified invoice worker):
+
+```sh
+awk '/MemAvailable|SwapTotal|SwapFree/ {print}' /proc/meminfo
+cat /proc/pressure/cpu /proc/pressure/memory
+awk '/^pswpin |^pswpout |^oom_kill / {print}' /proc/vmstat
+cat /proc/PID/cgroup
+# Read cpu.stat, memory.current and memory.events for the verified service cgroup.
+```
+
+Use a separate, minimal Nginx invoice log format with status, upstream status, request time and `$upstream_http_x_invoice_error`. Omit request paths, customer identifiers and cookies. These are proposed operations and are not applied to live services.
