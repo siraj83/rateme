@@ -130,7 +130,7 @@ Read first: [Production preflight](production-preflight.md) and [Launch reconcil
 
 ## Next actions in priority order (no implicit permission to perform prod changes)
 
-1. Review the invoice performance Draft PR #13. Verify one invoice worker on a host of this size, how the proxy routes invoice requests, and how disabled workers handle them.
+1. Hosted invoice performance qualification passed on PR #13. Review and verify the proposed singleton invoice worker, proxy routing, disabled API workers, and stable production headroom before cutover.
 2. Review the stacked changes. Proposed order for incorporating children into their ancestors is #13 → #12 → #11 → #9 → #7, bring documentation-only #10 into readiness, and review release PR #1 last. At each step verify the final tree and rerun checks as needed.
 3. Preserve the exact dirty production checkout and take a fresh encrypted database, Storage and configuration checkpoint after cutover authorization. Verify an isolated restore and assign off-host archive and separate key custody.
 4. Confirm real financial evidence and independent human reconciliation, runtime/migrator/operator/reviewer separation, verified TLS, canonical HTTPS APP_ORIGIN, loopback and blocked external Express reachability, proxy/HSTS, and forward recovery. Require an explicit production go/no-go and an operator runbook before opening writes.
@@ -167,3 +167,23 @@ The first instrumented sandbox matrix exercised 1/3/5/10 concurrent HTTP callers
 The code and documentation branches can be combined locally without conflicts using Git's merge-tree operation. No PR was merged. Issue #6 remains the production approval reference. The inspected live working tree was still `2ecf882` with 23 staged, 23 unstaged and 2 untracked paths. All 40 literal production route signatures were found in the candidate, whose session routes, role and TLS handling, invoice renderer and write freeze differ. Route matching does not establish behavioral equivalence. The inspected live Express listener is still wildcard on 3000, and APP_ORIGIN was absent from its process environment. Production remains NO-GO.
 
 A final phase-timed repeat measured one cold successful invoice at about 9.1 s, of which browser launch and page setup consumed about 8.2 s. The prior cold 504 was not reproduced with tracing. The 3/5/10 final-layout waves stayed blocked by the memory headroom check in the repeat. No live Chromium process or Playwright profile remained after teardown. The 12-second execution limit remains a provisional ceiling pending the cold/saturation matrix on an isolated host with stable headroom.
+
+
+## Hosted invoice performance qualification — 2026-12-12 UTC
+
+[PR #13](https://github.com/siraj83/rateme/pull/13) at `9c430c9499474b59209b500328011f4d98a77f1b` passed all four [Invoice performance jobs](https://github.com/siraj83/rateme/actions/runs/48870733994) and both Node versions in [final PR CI](https://github.com/siraj83/rateme/actions/runs/48870743111). This supersedes the locally blocked performance matrix above. The application sources are identical to the previously hosted-accepted invoice commit `3a5ff04556a1bb22f7893c62a8ca4cb70663c62b`; only test, workflow and document files changed, so the targeted Staging evidence still applies.
+
+The qualifying jobs used public-repository standard Ubuntu 24.04 runners, Node 20/22, and a disposable PostgreSQL 17 service. Chromium's live sandbox page proved enabled namespace/SUID and Seccomp-BPF layers. The constrained jobs used a 2 GiB cgroup, two CPU equivalents, 384 MiB resident synthetic pressure and two duty-cycle CPU workers. PostgreSQL ran outside that cgroup, and the hosted kernel/CPU/Chrome package differ from the production Snap host.
+
+| Concurrent callers | Successful / queue-full | Successful P50 range (ms) | Successful P95 range (ms) | Successful P99 range (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 26 / 0 | 362–632 | 368–732 | 368–732 |
+| 3 | 78 / 0 | 735–1375 | 1117–2097 | 1117–2097 |
+| 5 | 130 / 0 | 1094–2091 | 1839–3633 | 1853–3633 |
+| 10 | 130 / 130 | 1129–2061 | 1867–3540 | 1921–3540 |
+
+Ranges are per Node/mode/fixture group, including normal invoices and Arabic notes near the limit. The worst queue-full rejection was 44.2 ms; sampled health and subscription P95 stayed below 50 ms. Every burst stayed at one active browser renderer and each browser used up to 13 Chromium processes. Peak app/browser cgroup usage was 0.59–0.63 GiB standard or 0.95–0.97 GiB with pressure; end-of-job usage was 0.37–0.41 GiB. All four jobs had zero OOM kills, residual Chromium processes or Playwright profiles. Full P50/P95/P99 datasets and individual cold launches are kept in the workflow artifacts.
+
+All 52 fresh browser launches succeeded (20 per Node version on standard, six each constrained). Standard startup/page/PDF/cleanup P95 ranges were 124–158 / 190–234 / 31–45 / 62–462 ms, and total P95 was 392–890 ms. The maximum standard total was 967 ms; constrained totals stayed below 883 ms. A previous local cold 504 was not reproduced. Injected HTTP 504 and client cancellation validated timeout/cleanup and recovery; the origin of the previous local outlier remains unproven.
+
+**Invoice Performance: PASS. Release Candidate: READY for review. Production: NO-GO.** Keep one invoice renderer, four waiters, 24 s waiting and 12 s execution. Use the [NGINX/PM2 review proposal](invoice-worker-review.md) for the host-wide singleton and 45 s proxy timeout. A tested 2 GiB workload budget does not imply the current production host can safely provide it while running other services. Owner approval remains required for actual routing, capacity, current encrypted/off-host recovery custody, distinct production roles and verified TLS, independent human financial reconciliation, ingress stop/drain/reopen, forward recovery, and monitoring. Review #13 → #12 → #11 → #9 → #7, incorporate #10 into readiness, then review #1. Do not merge or deploy as part of qualification.
