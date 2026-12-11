@@ -1,4 +1,5 @@
 const { randomUUID } = require('node:crypto');
+const { performance } = require('node:perf_hooks');
 const { isUuid, submitReview } = require('./services/reviewService');
 const express = require('express');
 const { rateLimit } = require('express-rate-limit');
@@ -13,8 +14,9 @@ const subscriptionService = require('./services/subscriptionService');
 const adminService = require('./services/adminService');
 const writeFreeze = require('./services/writeFreeze');
 const platformSettingsService = require('./services/platformSettingsService');
-const generateInvoiceTemplate = require('./templates/pdf/invoiceTemplate');
-const { chromium } = require('playwright-core');
+const { createInvoiceQueue, invoiceError } = require('./services/invoiceQueue');
+const { renderInvoice } = require('./services/invoiceRenderer');
+const invoiceQueue = createInvoiceQueue();
 const app = express();
 // الوثوق بـ Nginx المحلي فقط
 app.set('trust proxy', 'loopback');
@@ -2037,98 +2039,72 @@ app.put('/api/admin/plans/:id', authenticateAdmin, async (req, res) => {
 });
 
 app.get('/api/admin/subscriptions/:id/invoice', authenticateAdmin, async (req, res) => {
+    const controller = new AbortController();
+    const disconnected = () => controller.abort();
+    res.once('close', disconnected);
     try {
-        const result = await db.query(
-            `
-      SELECT
-        s.id AS subscription_id,
-        s.starts_at,
-        s.ends_at,
-        s.payment_status,
-        s.payment_reference,
+        if (res.destroyed) return;
+        if (process.env.INVOICE_ENABLED === 'false') throw invoiceError('INVOICE_DISABLED', 503);
+        const { value, queueMs, executionMs } = await invoiceQueue(async ({ signal, timeout }) => {
+            const started = performance.now();
+            const result = await db.query(
+                `
+          SELECT
+            s.id AS subscription_id,
+            s.starts_at,
+            s.ends_at,
+            s.payment_status,
+            s.payment_reference,
 
-        r.name AS restaurant_name,
-        r.phone AS restaurant_phone,
+            r.name AS restaurant_name,
+            r.phone AS restaurant_phone,
 
-        u.phone AS user_phone,
+            u.phone AS user_phone,
 
-        p.display_name AS plan_name,
-        p.price
-      FROM subscriptions s
-      JOIN restaurants r
-        ON r.id = s.restaurant_id
-      LEFT JOIN users u
-        ON u.restaurant_id = r.id
-      JOIN plans p
-        ON p.id = s.plan_id
-      WHERE s.id = $1
-      `,
-            [req.params.id]
-        );
-
-        if (result.rows.length === 0) {
-            return res.status(404).json({
-                success: false,
-                message: 'Subscription not found'
-            });
-        }
-
-        const inv = result.rows[0];
-
-        const settings = await platformSettingsService.getSettings();
-
-        const platformName = settings?.platform_name || 'Rate Me';
-        const platformNameAr = settings?.platform_name_ar || 'قيمني';
-        const platformLogo = settings?.logo_url || '';
-        const currency = settings?.currency || 'د.ل';
-        const invoicePrefix = settings?.invoice_prefix || 'INV';
-        const invoiceFooter =
-            settings?.invoice_footer ||
-            'هذه الفاتورة صادرة إلكترونياً من منصة Rate Me.';
-
-        const invoiceNo =
-            `${invoicePrefix}-${new Date().getFullYear()}-${String(Date.now()).slice(-6)}`;
-
-        const html = generateInvoiceTemplate({
-            inv,
-            settings,
-            invoiceNo,
-            currency
-        });
-        const browser = await chromium.launch({
-            executablePath: process.env.CHROME_BIN || '/usr/bin/chromium-browser',
-            chromiumSandbox: process.env.NODE_ENV === 'production',
-            timeout: 60000
-        });
-        let pdfBuffer;
-        try {
-            const page = await browser.newPage({ javaScriptEnabled: false });
-            await page.setContent(html, { waitUntil: 'load', timeout: 60000 });
-            await page.evaluate(() => document.fonts.ready.then(() => undefined));
-            pdfBuffer = await page.pdf({
-                format: 'A4',
-                printBackground: true,
-                preferCSSPageSize: true,
-                margin: { top: '0mm', right: '0mm', bottom: '0mm', left: '0mm' }
-            });
-        } finally {
-            await browser.close();
-        }
-
-        res.setHeader('Content-Type', 'application/pdf');
-        res.setHeader(
-            'Content-Disposition',
-            `attachment; filename="rateme-invoice-${invoiceNo}.pdf"`
-        );
-
-        res.send(pdfBuffer);
-
+            p.display_name AS plan_name,
+            p.price
+          FROM subscriptions s
+          JOIN restaurants r
+            ON r.id = s.restaurant_id
+          LEFT JOIN users u
+            ON u.restaurant_id = r.id
+          JOIN plans p
+            ON p.id = s.plan_id
+          WHERE s.id = $1
+          `,
+                [req.params.id]
+            );
+            if (!result.rows.length) throw invoiceError('INVOICE_NOT_FOUND', 404);
+            signal.throwIfAborted();
+            const settings = await platformSettingsService.getSettings();
+            signal.throwIfAborted();
+            const invoiceNo = (settings?.invoice_prefix || 'INV') + '-' +
+                new Date().getFullYear() + '-' + randomUUID();
+            const invoice = await renderInvoice({
+                inv: result.rows[0], settings, invoiceNo, currency: settings?.currency || 'د.ل'
+            }, { signal, timeout: timeout - (performance.now() - started) });
+            return { ...invoice, invoiceNo };
+        }, controller.signal);
+        if (res.destroyed) return;
+        const filename = value.invoiceNo.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 160);
+        res.set({
+            'Cache-Control': 'no-store',
+            'Content-Type': 'application/pdf',
+            'Content-Disposition': `attachment; filename="rateme-invoice-${filename}.pdf"`,
+            'Server-Timing': `invoice_queue;dur=${queueMs.toFixed(1)}, invoice_render;dur=${value.renderMs.toFixed(1)}, invoice_execution;dur=${executionMs.toFixed(1)}`
+        }).send(value.pdf);
     } catch (error) {
-        console.error(error);
-        res.status(500).json({
+        if (res.destroyed || controller.signal.aborted) return;
+        const status = error.status || 500;
+        if (status === 503) res.set('Retry-After', '5');
+        if (status === 500) console.error('Invoice generation failed:', error.code || error.name);
+        res.set('Cache-Control', 'no-store').status(status).json({
             success: false,
-            message: 'تعذّر تنفيذ الطلب.'
+            code: status === 500 ? 'INVOICE_FAILED' : error.code,
+            message: status === 503 ? 'خدمة الفواتير مشغولة مؤقتًا. حاول مرة أخرى لاحقًا.' : 'تعذّر توليد الفاتورة.'
         });
+    } finally {
+        res.removeListener('close', disconnected);
     }
 });
 

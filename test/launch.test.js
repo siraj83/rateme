@@ -122,7 +122,7 @@ test('review form ignores a double submit and reuses the request ID after a fail
     await retry;
 });
 
-test('Chromium renders untrusted labels literally and blocks executable URLs', { skip: !process.env.CHROME_BIN }, async t => {
+test('Chromium renders untrusted labels literally and blocks executable URLs', { skip: !process.env.CHROME_BIN || Boolean(process.env.INVOICE_BENCHMARK) }, async t => {
     const browser = await require('playwright-core').chromium.launch({ executablePath:process.env.CHROME_BIN });
     t.after(() => browser.close());
     const page = await browser.newPage();
@@ -506,12 +506,28 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
         assert.equal((await appDb.query('SELECT id FROM restaurants')).rowCount, 0);
     });
 
+    if (process.env.INVOICE_BENCHMARK) {
+        await t.test('qualify invoice HTTP performance on disposable PostgreSQL', async () => {
+            const {rows:[secondary]} = await db.query(
+                'SELECT id FROM subscriptions WHERE restaurant_id=$1', [other.restaurant]);
+            await db.query("UPDATE restaurants SET name='InvoiceFixtureAlpha' WHERE id=$1", [tenant.restaurant]);
+            await db.query("UPDATE restaurants SET name='InvoiceFixtureBeta' WHERE id=$1", [other.restaurant]);
+            await require('./support/invoice-benchmark')({
+                base, db, admin: admin.cookie, tenant: tenant.token.cookie,
+                subscriptions: [subscription.id, secondary.id]
+            });
+        });
+        return;
+    }
+
     await t.test('administrator can render an invoice with real Chromium', { skip: !process.env.CHROME_BIN }, async () => {
         const path = `/api/admin/subscriptions/${subscription.id}/invoice`;
         assert.equal((await api(path, { token: tenant.token })).status, 401);
         const response = await api(path, { token: admin });
         assert.equal(response.status, 200);
         assert.match(response.headers.get('content-disposition'), /^attachment;/);
+        assert.equal(response.headers.get('cache-control'), 'no-store');
+        assert.match(response.headers.get('server-timing'), /invoice_queue;dur=.*invoice_render;dur=/);
         assert.equal(response.pdf.subarray(0, 5).toString(), '%PDF-');
         assert.ok(response.pdf.length > 1000);
     });
