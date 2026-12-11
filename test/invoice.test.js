@@ -102,3 +102,45 @@ test('extended Arabic invoice notes remain complete on a separate print page', (
     assert.match(html, /&lt;آخر سطر&gt;/);
     assert.equal((html.match(/&lt;آخر سطر&gt;/g) || []).length, 1);
 });
+
+test('invoice admission fails safely on low RAM, cgroup limits, pressure or bad telemetry', async () => {
+    const { requireInvoiceResources } = require('../services/invoiceResourceGuard');
+    const KiB = 1024;
+    const MiB = 1024 * KiB;
+    const leaf = '/sys/fs/cgroup/service/worker';
+    const parent = '/sys/fs/cgroup/service';
+    const values = {
+        '/proc/meminfo': 'MemAvailable: 1048576 kB\n',
+        '/proc/pressure/cpu': 'some avg10=2.00 avg60=1.00 total=0',
+        '/proc/pressure/memory': 'full avg10=0.00 avg60=1.00 total=0',
+        '/proc/self/cgroup': '0::/service/worker\n',
+        [leaf + '/memory.max']: 'max',
+        [leaf + '/cpu.pressure']: 'some avg10=2.00 avg60=1.00 total=0',
+        [parent + '/memory.max']: String(2 * 1024 * MiB),
+        [parent + '/memory.current']: String(512 * MiB),
+        '/sys/fs/cgroup/memory.max': 'max'
+    };
+    const read = overrides => async name => {
+        const value = name in overrides ? overrides[name] : values[name];
+        if (value == null) throw Object.assign(new Error('Missing'), { code: 'ENOENT' });
+        return value;
+    };
+    const run = overrides => requireInvoiceResources({ platform: 'linux', read: read(overrides) });
+    await run({
+        '/proc/self/cgroup': '0::/\n',
+        '/sys/fs/cgroup/cpu.pressure': 'some avg10=2.00 avg60=1.00 total=0'
+    });
+    for (const overrides of [
+        { '/proc/meminfo': 'MemAvailable: 870399 kB' },
+        { [parent + '/memory.current']: String(1300 * MiB) },
+        { '/proc/pressure/cpu': 'some avg10=80.00 avg60=0.00' },
+        { [leaf + '/cpu.pressure']: 'some avg10=99.00 avg60=0.00' },
+        { '/proc/pressure/memory': 'full avg10=10.00 avg60=0.00' },
+        { [leaf + '/memory.max']: null },
+        { '/proc/self/cgroup': '0::/../unexpected' },
+        { '/proc/meminfo': 'MemAvailable: corrupt' }
+    ]) {
+        await assert.rejects(run(overrides), { code: 'INVOICE_RESOURCES_BUSY', status: 503 });
+        await run({});
+    }
+});
