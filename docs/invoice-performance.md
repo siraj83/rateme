@@ -21,3 +21,18 @@ Review from the deepest child toward the release branch. Preserve branch commits
 | Monitoring | Watch invoice 503/504, queue/render durations, CPU/RAM and Chromium cleanup, plus health, CSRF/login, payment replays, review submission and denied direct ingress. Assign a recovery owner and stop thresholds before enabling public writes. |
 
 The established Staging baseline for PR #12 is recorded in the project continuity note. The invoice change has its own acceptance and capacity measurements.
+
+## Qualification protocol on GitHub standard runners
+
+`Invoice performance` runs on free GitHub-hosted Ubuntu 24.04 with Node 20/22 and a disposable PostgreSQL 17 service. The runner verifies Chromium's actual namespace or SUID and Seccomp-BPF status before test requests. The standard matrix uses 20 clean browser launches per Node version (no browser process or profile reused; OS page caches are not explicitly flushed). Each version uses five normal and three near-limit Arabic-notes bursts at each of 1, 3, 5 and 10 concurrent HTTP clients. The constrained matrix uses six cold attempts, three normal bursts and two large bursts at each level. Nearest-rank P99 with fewer than 100 observations is a tail sample, not a production percentile guarantee.
+
+The production inventory observed two logical CPUs, about 1.92 GiB physical RAM, 4 GiB swap and Linux 6.8.0-11-generic. The constrained workflow caps the entire benchmark/app/browser cgroup at 2 GiB and two CPU equivalents, then holds 384 MiB of resident synthetic memory and introduces two CPU duty-cycle workers. PostgreSQL runs in a separate service container, and the hosted runner's kernel, swap, CPU speed and cold caches can differ from production. This is a controlled approximation.
+
+Acceptance was fixed before submitting the workflow:
+
+- Every ordinary admitted invoice must succeed, use one active renderer at most, complete within 12 s execution, spend at most 24 s waiting and finish the HTTP request within 37 s. For 10 clients, exactly five are served and five must return queue-full 503 within 1 s.
+- Health and authenticated subscription reads must always return 200 throughout each burst, with a combined sampled P95 at most 1 s. Each returned PDF must contain its own fixture label and exclude the other fixture's label. Large notes must include the final marker and both embedded Tajawal fonts.
+- Cold samples require successful rendering with all phases recorded. Injected deadline and active/queued client cancellation must recover, preserving the active slot until the failed work stops. No OOM kills, lingering Chromium processes or new Playwright profiles after cleanup.
+- Keep one invoice-enabled Express process per host until validated under host resource constraints. A disabled process must return 503 to an authenticated invoice request, independent of proxy routing.
+
+For review only, expose the designated invoice worker on a loopback port and direct the case-insensitive invoice location in Nginx to that worker. Keep all other PM2 instances at `INVOICE_ENABLED=false` and prevent direct ingress to each backend port. Recommended initial proxy read timeout is 45 s (24 s queue + 12 s execution + auth/network margin), subject to the benchmark results. Alert separately on regular `INVOICE_QUEUE_FULL`, `INVOICE_QUEUE_TIMEOUT` and `INVOICE_EXECUTION_TIMEOUT`. A burst test does not authorize scaling browser concurrency.
