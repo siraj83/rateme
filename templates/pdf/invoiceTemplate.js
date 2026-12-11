@@ -428,12 +428,9 @@ function generateInvoiceTemplate({
   /* Keep the signature and footer in the print flow. Long notes use a
      continuation page so no text sits behind the decorative footer. */
   .invoice-page {
-    min-height: 297mm;
     height: auto;
     padding-top: 12mm;
     overflow: visible;
-    display: flex;
-    flex-direction: column;
     overflow-wrap: anywhere;
   }
   .top { padding-bottom: 10px; }
@@ -448,10 +445,9 @@ function generateInvoiceTemplate({
   .bottom { margin: 14px 0 12px; break-inside: avoid; }
   .footer {
     position: static;
-    margin: auto -16mm 0;
+    margin: 12px -16mm 0;
     min-height: 25mm;
     height: auto;
-    flex: none;
     break-inside: avoid;
   }
   .invoice-continuation {
