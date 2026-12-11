@@ -32,3 +32,40 @@ Use the [production cutover runbook](production-cutover-runbook.md) as the execu
 - Review Nginx and PM2 candidate files before installation. Bind API and invoice worker to loopback, verify HTTPS and HSTS, and verify external clients cannot reach Express directly. Enable invoices only on the single designated worker. Keep 850 MiB of memory headroom, four waiting requests, a 24 s queue timeout, a 12 s render timeout, Chromium Sandbox and a 45 s Nginx upstream read timeout.
 - Run the scoped acceptance in the cutover runbook. Verify freeze, tenant boundaries, login, reviews, payment idempotency, invoices, resource-pressure refusal and health. Monitor RAM, CPU, swap, OOM and invoice 503/504. Avoid backup and invoice rendering overlap.
 - If a gate fails, keep writes closed, preserve logs and reconcile the existing ledger. Deploy a verified, schema-compatible forward fix. Use the encrypted checkpoint to rehearse recovery in isolation and compare fingerprints. Never overwrite post-migration writes with an older snapshot.
+
+### Copy and verify the checkpoint on Windows
+
+Run in PowerShell on the owner's device. Fill in the SSH alias and the absolute private checkpoint directory issued during the authorized cutover. Use a new local directory for each checkpoint and confirm the SSH host key through the approved channel.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$Source = 'OWNER_SSH_ALIAS:/absolute/private/checkpoint'
+$Destination = Join-Path $HOME ('rateme-cutover-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+New-Item -ItemType Directory -Path (Join-Path $Destination 'evidence') | Out-Null
+
+scp -pr "${Source}/archive" $Destination
+if ($LASTEXITCODE -ne 0) { throw 'Archive transfer failed' }
+scp -p "${Source}/evidence/archive-sha256.txt" (Join-Path $Destination 'evidence')
+if ($LASTEXITCODE -ne 0) { throw 'Manifest transfer failed' }
+
+$Verified = @{}
+Get-Content -LiteralPath (Join-Path $Destination 'evidence/archive-sha256.txt') | ForEach-Object {
+    if ($_ -notmatch '^([a-fA-F0-9]{64}) [ *](archive/[a-zA-Z0-9._-]+\.gpg)$') {
+        throw 'Unexpected checksum manifest entry'
+    }
+    $Expected = $Matches[1]
+    $Relative = $Matches[2]
+    if ($Verified.ContainsKey($Relative)) { throw "Duplicate manifest entry: $Relative" }
+    $File = Join-Path $Destination $Relative
+    $Hash = (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash
+    if ($Hash -ine $Expected) { throw "Checksum mismatch: $Relative" }
+    $Verified[$Relative] = $true
+    Write-Host "Verified $Relative"
+}
+$Required = @('app-pm2.tar.gz.gpg', 'db.gpg', 'nginx.tar.gz.gpg', 'roles.gpg', 'schema-acl.gpg', 'storage.gpg')
+foreach ($Name in $Required) {
+    if (-not $Verified.ContainsKey("archive/$Name")) { throw "Missing archive: $Name" }
+}
+```
+
+Keep the decryption key separate. Confirm an isolated restore before migration or cleanup.

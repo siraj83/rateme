@@ -749,7 +749,6 @@ app.put('/api/products/:id', authenticate, requireActiveSubscription, async (req
         if (
             oldProduct.rows.length > 0 &&
             oldProduct.rows[0].image_url &&
-            image_url &&
             oldProduct.rows[0].image_url !== image_url
         ) {
             await deleteImageFromStorage(oldProduct.rows[0].image_url, req.user.restaurant_id);
@@ -797,6 +796,12 @@ app.delete('/api/products/:id', writeFreeze.requireOpen, authenticate, requireAc
 
     } catch (error) {
         if (writeFreeze.isUnavailable(error)) return writeFreeze.unavailable(res);
+        if (error.code === '23503' && error.constraint === 'reviews_product_id_fkey') {
+            return res.status(409).json({
+                success: false,
+                message: 'لا يمكن حذف منتج له تقييمات. يمكنك إخفاؤه من صفحة التقييم.'
+            });
+        }
         console.error(error);
         res.status(500).json({
             success: false,
@@ -893,7 +898,6 @@ app.put('/api/restaurant/me', authenticate, async (req, res) => {
         if (
             oldRestaurant.rows.length > 0 &&
             oldRestaurant.rows[0].logo_url &&
-            logo_url &&
             oldRestaurant.rows[0].logo_url !== logo_url
         ) {
             await deleteImageFromStorage(oldRestaurant.rows[0].logo_url, req.user.restaurant_id);

@@ -623,6 +623,23 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
         assert.equal((await submit({ ...review, branch_id: otherBranch.id })).status, 404);
     });
 
+    await t.test('product deletion preserves existing reviews', async () => {
+        const reviewCount = async () => (await db.query(
+            'SELECT count(*)::int AS count FROM reviews WHERE product_id = $1', [product.id]
+        )).rows[0].count;
+        const before = await reviewCount();
+        assert.ok(before > 0);
+        const { rows: [previous] } = await db.query('SELECT ends_at FROM subscriptions WHERE id = $1', [subscription.id]);
+        try {
+            await db.query("UPDATE subscriptions SET ends_at = LOCALTIMESTAMP + INTERVAL '1 day' WHERE id = $1", [subscription.id]);
+            const response = await api(`/api/products/${product.id}`, { method: 'DELETE', token: tenant.token });
+            assert.equal(response.status, 409);
+            assert.equal(await reviewCount(), before);
+        } finally {
+            await db.query('UPDATE subscriptions SET ends_at = $1 WHERE id = $2', [previous.ends_at, subscription.id]);
+        }
+    });
+
     await t.test('freeze drains admitted transactions, rejects new writers and preserves replay after restart', async () => {
         const productPath = `/api/products/${product.id}/reviews`;
         const review = {

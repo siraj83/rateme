@@ -680,7 +680,7 @@
                     );
 
                     showToast(
-                        getMessage(
+                        error.status === 409 ? error.message : getMessage(
                             'PRODUCTS.DELETE_ERROR',
                             'تعذر حذف المنتج.'
                         ),
