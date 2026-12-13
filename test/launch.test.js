@@ -335,8 +335,8 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
         return response.headers.getSetCookie().filter(value => !value.includes('Expires=Thu, 01 Jan 1970'))
             .map(value => value.split(';')[0]).join('; ');
     }
-    async function api(path, { method = 'GET', token, body, wrongOrigin, skipCsrf, wrongCsrf } = {}) {
-        const headers = { 'x-forwarded-proto': 'https', origin: wrongOrigin || origin };
+    async function api(path, { method = 'GET', token, body, wrongOrigin, skipCsrf, wrongCsrf, requestHeaders } = {}) {
+        const headers = { 'x-forwarded-proto': 'https', origin: wrongOrigin || origin, ...requestHeaders };
         if (token) headers.cookie = token.cookie;
         if (body && !(body instanceof FormData)) headers['content-type'] = 'application/json';
         const bootstrap = ['/api/admin/login','/api/login','/api/register'].includes(path);
@@ -362,6 +362,7 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
     assert.equal(login.status, 200);
     assert.equal(login.json.token, undefined);
     assert.match(login.headers.get('set-cookie'), /HttpOnly; Secure; SameSite=Lax/);
+    assert.equal(login.headers.get('cache-control'), 'no-store');
     const admin = login.session;
     await t.test('readiness fails when a required runtime grant is removed', async () => {
         assert.equal((await api('/health')).status, 200);
@@ -446,9 +447,73 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
 
     const { rows: [branch] } = await db.query('SELECT id FROM branches WHERE restaurant_id = $1', [tenant.restaurant]);
     const { rows: [product] } = await db.query("INSERT INTO products (restaurant_id, name) VALUES ($1, 'Fixture product') RETURNING id", [tenant.restaurant]);
+    await t.test('sensitive HTTP responses reject cache revalidation and retain session boundaries', async () => {
+        for (const [path, token] of [
+            ['/API/ADMIN/DASHBOARD/', admin],
+            ['/API/RESTAURANT/ME/', tenant.token],
+            ['/api/admin/restaurants', admin],
+            ['/api/admin/plans', admin],
+            ['/api/admin/platform-settings', admin],
+            ['/api/subscription', tenant.token],
+            ['/api/products', tenant.token],
+            ['/api/branches', tenant.token],
+            ['/api/dashboard/stats', tenant.token]
+        ]) {
+            const original = await api(path, { token });
+            assert.equal(original.status, 200, path);
+            assert.equal(original.headers.get('cache-control'), 'no-store', path);
+            const requestHeaders = { 'if-none-match': original.headers.get('etag') || '*', 'cache-control': 'max-age=0' };
+            const cached = await api(path, { token, requestHeaders });
+            assert.equal(cached.status, 200, path);
+            assert.deepEqual(cached.json, original.json);
+            assert.equal(cached.headers.get('cache-control'), 'no-store', path);
+            const unauthenticated = await api(path, { requestHeaders });
+            assert.equal(unauthenticated.status, 401, path);
+            assert.equal(unauthenticated.headers.get('cache-control'), 'no-store', path);
+        }
+
+        const head = await fetch(base + '/API/ADMIN/DASHBOARD/', {
+            method: 'HEAD', headers: { cookie: admin.cookie, 'if-none-match': '*', 'cache-control': 'max-age=0' }
+        });
+        assert.equal(head.status, 200);
+        assert.equal(head.headers.get('cache-control'), 'no-store');
+        assert.equal(await head.text(), '');
+
+        const privatePage = await fetch(base + '/ADMIN/', {
+            headers: { 'if-modified-since': 'Thu, 01 Jan 2099 00:00:00 GMT', 'cache-control': 'max-age=0' }
+        });
+        assert.equal(privatePage.status, 200);
+        assert.equal(privatePage.headers.get('cache-control'), 'no-store');
+        assert.match(await privatePage.text(), /<html/i);
+
+        const assetPath = base + '/assets/js/admin.js';
+        const asset = await fetch(assetPath);
+        assert.equal(asset.status, 200);
+        assert.match(asset.headers.get('cache-control'), /public/);
+        assert.ok(asset.headers.get('etag'));
+        await asset.arrayBuffer();
+        const revalidatedAsset = await fetch(assetPath, {
+            headers: { 'if-none-match': asset.headers.get('etag'), 'cache-control': 'max-age=0' }
+        });
+        assert.equal(revalidatedAsset.status, 304);
+
+        const adminService = require('../services/adminService');
+        const stats = adminService.getDashboardStats;
+        adminService.getDashboardStats = async () => { throw new Error('fixture dashboard error'); };
+        try {
+            const failed = await api('/api/admin/dashboard', { token: admin });
+            assert.equal(failed.status, 500);
+            assert.equal(failed.headers.get('cache-control'), 'no-store');
+        } finally {
+            adminService.getDashboardStats = stats;
+        }
+    });
+
     await t.test('CSRF, role isolation, expiry, and logout prevent session replay', async () => {
         const loginBody = { username: 'fixture-admin', password: 'fixture-admin-password' };
-        assert.equal((await api('/api/admin/login', { method: 'POST', body: loginBody, skipCsrf: true })).status, 403);
+        const csrfRejected = await api('/api/admin/login', { method: 'POST', body: loginBody, skipCsrf: true });
+        assert.equal(csrfRejected.status, 403);
+        assert.equal(csrfRejected.headers.get('cache-control'), 'no-store');
         assert.equal((await api('/api/admin/login', { method: 'POST', body: loginBody, wrongOrigin: 'https://foreign.invalid' })).status, 403);
         const path = '/api/restaurant/me';
         for (const flags of [{skipCsrf:true}, {wrongCsrf:true}, {wrongOrigin:'https://foreign.invalid'}]) {
@@ -458,14 +523,24 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
         const fresh = await api('/api/login', { method:'POST', body });
         assert.equal(fresh.status,200);
         assert.equal((await api('/api/session/admin',{token:fresh.session})).status,401);
-        assert.equal((await api('/api/session/restaurant/logout',{method:'POST',token:fresh.session})).status,204);
-        assert.equal((await summary(fresh.session)).status,401);
+        assert.equal(fresh.headers.get('cache-control'), 'no-store');
+        const subscriptionRead = await summary(fresh.session);
+        const logout = await api('/api/session/restaurant/logout', { method: 'POST', token: fresh.session });
+        assert.equal(logout.status, 204);
+        assert.equal(logout.headers.get('cache-control'), 'no-store');
+        const replay = await api('/api/subscription', {
+            token: fresh.session, requestHeaders: { 'if-none-match': subscriptionRead.headers.get('etag') || '*', 'cache-control': 'max-age=0' }
+        });
+        assert.equal(replay.status, 401);
+        assert.equal(replay.headers.get('cache-control'), 'no-store');
 
         const expired = await api('/api/login', { method:'POST', body });
         const raw = expired.session.cookie.split('=')[1];
         const digest = require('node:crypto').createHash('sha256').update(raw).digest('hex');
         await db.query("UPDATE rateme_access.sessions SET expires_at=now()-interval '1 second' WHERE digest=$1",[digest]);
-        assert.equal((await summary(expired.session)).status,401);
+        const expiredRead = await summary(expired.session);
+        assert.equal(expiredRead.status, 401);
+        assert.equal(expiredRead.headers.get('cache-control'), 'no-store');
         assert.equal((await summary(tenant.token)).status,200);
     });
 
@@ -572,6 +647,7 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
             assert.equal(response.json.code, 'INVOICE_RESOURCES_BUSY');
             assert.equal(response.headers.get('retry-after'), '5');
             assert.equal(response.headers.get('x-invoice-error'), 'INVOICE_RESOURCES_BUSY');
+            assert.equal(response.headers.get('cache-control'), 'no-store');
             assert.equal((await api('/health')).status, 200);
             assert.equal((await summary(tenant.token)).status, 200);
         } finally {
@@ -851,4 +927,14 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
         await assert.rejects(resume(conflicting), /differs from latest activity/);
         assert.equal((await submit(review)).status, 503);
     });
+    await t.test('the admin login limiter retains no-store', async () => {
+        let result;
+        for (let attempts = 0; attempts < 6; attempts++) {
+            result = await api('/api/admin/login', { method: 'POST', skipCsrf: true });
+            if (result.status === 429) break;
+        }
+        assert.equal(result.status, 429);
+        assert.equal(result.headers.get('cache-control'), 'no-store');
+    });
+
 });

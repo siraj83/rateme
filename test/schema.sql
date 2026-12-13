@@ -22,7 +22,8 @@ CREATE TABLE restaurants (
     name text NOT NULL,
     slug text UNIQUE,
     phone varchar(20),
-    logo_url text, description text, address text, google_maps_url text
+    logo_url text, description text, address text, google_maps_url text,
+    created_at timestamp DEFAULT now()
 );
 CREATE TABLE users (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -69,7 +70,8 @@ CREATE TABLE products (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     restaurant_id uuid REFERENCES restaurants,
     name text NOT NULL,
-    is_visible boolean DEFAULT true, price numeric, image_url text
+    is_visible boolean DEFAULT true, price numeric, image_url text,
+    created_at timestamp DEFAULT now()
 );
 CREATE TABLE reviews (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
