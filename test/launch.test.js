@@ -415,6 +415,35 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
 
     const { rows: [subscription] } = await db.query('SELECT id FROM subscriptions WHERE restaurant_id = $1', [tenant.restaurant]);
     const { rows: [otherBranch] } = await db.query('SELECT id FROM branches WHERE restaurant_id = $1', [other.restaurant]);
+    await t.test('admin statistics and plan reads preserve scoped results', async () => {
+        await db.query(
+            'INSERT INTO plan_features (plan_id, feature_key, feature_value) VALUES ($1, $2, $3)',
+            [plan.id, 'qr_code', 'true']
+        );
+        try {
+            const plans = await api('/api/admin/plans', { token: admin });
+            assert.equal(plans.status, 200);
+            assert.deepEqual(plans.json.plans.find(x => x.id === plan.id).features, { qr_code: 'true' });
+            assert.ok(plans.json.plans.filter(x => x.id !== plan.id).every(x => Object.keys(x.features).length === 0));
+            assert.ok(plans.json.plans.every((x, i, all) => i === 0 || Number(all[i - 1].price) <= Number(x.price)));
+            const dashboard = await api('/api/admin/dashboard', { token: admin });
+            assert.equal(dashboard.status, 200);
+            const { rows: [expected] } = await db.query(`
+                SELECT (SELECT COUNT(*)::int FROM restaurants) AS restaurants,
+                       (SELECT COUNT(*)::int FROM users) AS users,
+                       (SELECT COUNT(*)::int FROM subscriptions WHERE status = 'active') AS active_subscriptions,
+                       (SELECT COUNT(*)::int FROM subscriptions WHERE status = 'expired') AS expired_subscriptions,
+                       (SELECT COUNT(*)::int FROM subscriptions WHERE payment_status = 'pending') AS pending_payments
+            `);
+            assert.deepEqual(dashboard.json.stats, expected);
+            for (const route of ['/api/admin/plans', '/api/admin/dashboard']) {
+                assert.equal((await api(route, { token: tenant.token })).status, 401);
+            }
+        } finally {
+            await db.query('DELETE FROM plan_features WHERE plan_id = $1 AND feature_key = $2', [plan.id, 'qr_code']);
+        }
+    });
+
     const { rows: [branch] } = await db.query('SELECT id FROM branches WHERE restaurant_id = $1', [tenant.restaurant]);
     const { rows: [product] } = await db.query("INSERT INTO products (restaurant_id, name) VALUES ($1, 'Fixture product') RETURNING id", [tenant.restaurant]);
     await t.test('CSRF, role isolation, expiry, and logout prevent session replay', async () => {
