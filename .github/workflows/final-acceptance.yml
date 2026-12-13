@@ -1,0 +1,47 @@
+name: Final Acceptance
+on:
+  push:
+    branches: [release/final-candidate]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        node: [20, 22]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: rateme_test
+          POSTGRES_PASSWORD: fixture-only
+          POSTGRES_DB: rateme_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U rateme_test -d rateme_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://rateme_test:fixture-only@127.0.0.1:5432/rateme_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - name: Run focused acceptance in a disposable Linux service
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/final-acceptance"
+          openssl req -x509 -newkey rsa:2048 -noenc -days 1 -subj '/CN=127.0.0.1' \
+            -addext 'subjectAltName=IP:127.0.0.1' -keyout "$RUNNER_TEMP/final-acceptance/key.pem" \
+            -out "$RUNNER_TEMP/final-acceptance/cert.pem" 2>/dev/null
+          sudo systemd-run --quiet --pipe --wait --collect --unit=rateme-final-fixture \
+            --uid="$(id -u)" --gid="$(id -g)" --working-directory="$PWD" \
+            -p MemoryMax=2G -p CPUQuota=200% \
+            -E "TEST_DATABASE_URL=$TEST_DATABASE_URL" -E "CHROME_BIN=$(command -v google-chrome)" \
+            -E "FINAL_ACCEPTANCE_TLS_DIR=$RUNNER_TEMP/final-acceptance" \
+            "$(command -v node)" --test test/launch.test.js

@@ -1,10 +1,6 @@
-const adminToken = localStorage.getItem('adminToken');
 let adminRestaurants = [];
 let adminPlans = [];
 
-if (!adminToken) {
-    window.location.href = '/admin-login';
-}
 
 document.addEventListener('DOMContentLoaded', async () => {
     initAdminNavigation();
@@ -13,11 +9,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     document.getElementById('welcomeMsg').innerText =
         'مرحبًا بك في لوحة مسؤول المنصة 👋';
 
-    await loadAdminDashboard();
-    await loadAdminRestaurants();
-    await loadAdminPlans();
-
-
     document.getElementById('refreshAdminBtn')?.addEventListener('click', async () => {
         await loadAdminDashboard();
         await loadAdminRestaurants();
@@ -25,22 +16,18 @@ document.addEventListener('DOMContentLoaded', async () => {
         showToast('تم تحديث البيانات', 'success');
     });
 
-    await loadPlatformSettings();
-
     document
         .getElementById('platformSettingsForm')
         ?.addEventListener('submit', savePlatformSettings);
 
-    document.getElementById('logoutBtn')?.addEventListener('click', () => {
-        localStorage.removeItem('adminToken');
-        localStorage.removeItem('adminUser');
-        window.location.href = '/admin-login';
-    });
+    document.getElementById('logoutBtn')?.addEventListener('click', () =>
+        RateMeSession.logout('admin').catch(error => showToast(error.message, 'error')));
 
     document.getElementById('closeSubscriptionModal')?.addEventListener('click', closeSubscriptionModal);
     document.getElementById('subscriptionForm')?.addEventListener('submit', saveSubscriptionChanges);
     document.getElementById('closePlanModal')?.addEventListener('click', closePlanModal);
     document.getElementById('planForm')?.addEventListener('submit', savePlanChanges);
+    await Promise.all([loadAdminDashboard(), loadAdminRestaurants(), loadAdminPlans(), loadPlatformSettings()]);
 });
 
 window.openPlanEditor = function (planId) {
@@ -186,21 +173,13 @@ function initAdminProfileTabs() {
 }
 
 async function adminFetch(url, options = {}) {
-    const res = await fetch(url, {
-        ...options,
-        headers: {
-            ...(options.headers || {}),
-            Authorization: `Bearer ${adminToken}`
-        }
-    });
-
-    const data = await res.json();
-
-    if (res.status === 401 || res.status === 403) {
-        localStorage.removeItem('adminToken');
-        window.location.href = '/admin-login';
+    const res = await RateMeSession.request('admin', url, options);
+    if (res.status === 401) {
+        window.location.replace('/admin-login');
         return null;
     }
+    const data = (res.headers.get('Content-Type') || '').includes('application/json')
+        ? await res.json() : { success: false, message: 'تعذّر تنفيذ الطلب.' };
 
     return { res, data };
 }
@@ -223,7 +202,7 @@ async function loadPlatformSettings() {
     if (sidebarLogo) {
         if (s.logo_url) {
             sidebarLogo.src =
-                s.logo_url;
+                safeWebUrl(s.logo_url);
 
             sidebarLogo.style.display =
                 'block';
@@ -245,7 +224,7 @@ async function loadPlatformSettings() {
     document.getElementById('platformCurrency').value = s.currency || 'د.ل';
     document.getElementById('platformCurrencyCode').value = s.currency_code || 'LYD';
     document.getElementById('platformInvoicePrefix').value = s.invoice_prefix || 'INV';
-    document.getElementById('platformTrialDays').value = s.trial_days || 7;
+    document.getElementById('platformTrialDays').value = s.trial_days ?? 14;
     document.getElementById('platformInvoiceFooter').value = s.invoice_footer || '';
 }
 
@@ -264,7 +243,7 @@ async function savePlatformSettings(e) {
         currency: document.getElementById('platformCurrency').value.trim(),
         currency_code: document.getElementById('platformCurrencyCode').value.trim(),
         invoice_prefix: document.getElementById('platformInvoicePrefix').value.trim(),
-        trial_days: Number(document.getElementById('platformTrialDays').value || 7),
+        trial_days: Number(document.getElementById('platformTrialDays').value || 14),
         invoice_footer: document.getElementById('platformInvoiceFooter').value.trim()
     };
 
@@ -333,27 +312,27 @@ async function loadAdminRestaurants() {
         const tbody = document.getElementById('adminRestaurantsTableBody');
         if (!tbody) return;
 
-        tbody.innerHTML = '';
+        renderMarkup(tbody, '');
 
         data.restaurants.forEach(r => {
             const row = document.createElement('tr');
 
-            row.innerHTML = `
+            renderMarkup(row, safeMarkup`
         <td>${r.restaurant_name || '-'}</td>
         <td>${r.user_phone || r.restaurant_phone || '-'}</td>
         <td>${r.plan_name || '-'}</td>
         <td>${formatPaymentStatus(r.payment_status)}</td>
         <td>${formatSubscriptionStatus(r.subscription_status)}</td>
         <td class="actions">
-            <button class="edit-btn" onclick="openSubscriptionEditor('${r.subscription_id}')">
+            <button class="edit-btn" data-action="openSubscriptionEditor" data-arg="${r.subscription_id}">
                 إدارة
             </button>
 
-            <button class="btn" onclick="downloadInvoice('${r.subscription_id}')">
+            <button class="btn" data-action="downloadInvoice" data-arg="${r.subscription_id}">
                 فاتورة
             </button>
         </td>
-      `;
+      `);
 
             tbody.appendChild(row);
         });
@@ -372,7 +351,7 @@ function renderAdminRestaurantsMobile(restaurants) {
     const container = document.getElementById('adminRestaurantsMobileList');
     if (!container) return;
 
-    container.innerHTML = restaurants.map(r => `
+    renderMarkup(container, restaurants.map(r => safeMarkup`
     <div class="admin-mobile-card">
       <h3>${r.restaurant_name || '-'}</h3>
 
@@ -381,14 +360,14 @@ function renderAdminRestaurantsMobile(restaurants) {
       <p>💳 ${formatPaymentStatus(r.payment_status)}</p>
       <p>✅ ${formatSubscriptionStatus(r.subscription_status)}</p>
 
-      <button class="btn" onclick="openSubscriptionEditor('${r.subscription_id}')">
+      <button class="btn" data-action="openSubscriptionEditor" data-arg="${r.subscription_id}">
         إدارة الاشتراك
       </button>
-      <button class="btn" onclick="downloadInvoice('${r.subscription_id}')">
+      <button class="btn" data-action="downloadInvoice" data-arg="${r.subscription_id}">
         إصدار فاتورة
       </button>
     </div>
-  `).join('');
+  `));
 }
 
 async function loadAdminPlans() {
@@ -405,7 +384,7 @@ async function loadAdminPlans() {
         const container = document.getElementById('adminPlansContainer');
         if (!container) return;
 
-        container.innerHTML = data.plans.map(plan => `
+        renderMarkup(container, data.plans.map(plan => safeMarkup`
       <div class="admin-plan-card">
         <div class="admin-plan-header">
           <div>
@@ -432,11 +411,11 @@ async function loadAdminPlans() {
           ${renderPlanFeature('export_reports', plan.features?.export_reports)}
         </div>
 
-        <button class="btn" onclick="openPlanEditor('${plan.id}')">
+        <button class="btn" data-action="openPlanEditor" data-arg="${plan.id}">
           تعديل الباقة
         </button>
       </div>
-    `).join('');
+    `));
 
     } catch (error) {
         console.error(error);
@@ -461,7 +440,7 @@ function renderPlanFeature(key, value) {
 
     const enabled = value === 'true' || value === true;
 
-    return `
+    return safeMarkup`
     <span class="feature-pill ${enabled ? 'enabled' : 'disabled'}">
       ${enabled ? '✓' : '×'} ${labels[key] || key}
     </span>
@@ -472,7 +451,7 @@ function renderSubscriptionsList(restaurants) {
     const container = document.getElementById('adminSubscriptionsContainer');
     if (!container) return;
 
-    container.innerHTML = restaurants.map(r => `
+    renderMarkup(container, restaurants.map(r => safeMarkup`
     <div class="branch-card">
       <div>
         <strong>${r.restaurant_name || '-'}</strong>
@@ -482,29 +461,30 @@ function renderSubscriptionsList(restaurants) {
         <p>📅 ينتهي: ${r.ends_at ? new Date(r.ends_at).toLocaleDateString() : '-'}</p>
       </div>
 
-      <button class="edit-btn" onclick="openSubscriptionEditor('${r.subscription_id}')">
+      <button class="edit-btn" data-action="openSubscriptionEditor" data-arg="${r.subscription_id}">
         إدارة
       </button>
     </div>
-  `).join('');
+  `));
 }
 
 function formatPaymentStatus(status) {
-    if (status === 'paid') return '<span class="badge good">مدفوع</span>';
-    if (status === 'pending') return '<span class="badge ok">بانتظار الدفع</span>';
-    if (status === 'failed') return '<span class="badge bad">فشل الدفع</span>';
-    if (status === 'refunded') return '<span class="badge neutral">مسترجع</span>';
+    if (status === 'paid') return safeMarkup`<span class="badge good">مدفوع</span>`;
+    if (status === 'pending') return safeMarkup`<span class="badge ok">بانتظار الدفع</span>`;
+    if (status === 'failed') return safeMarkup`<span class="badge bad">فشل الدفع</span>`;
+    if (status === 'refunded') return safeMarkup`<span class="badge neutral">مسترجع</span>`;
 
-    return '<span class="badge neutral">غير محدد</span>';
+    return safeMarkup`<span class="badge neutral">غير محدد</span>`;
 }
 
 function formatSubscriptionStatus(status) {
-    if (status === 'active') return '<span class="badge good">نشط</span>';
-    if (status === 'trial') return '<span class="badge ok">تجريبي</span>';
-    if (status === 'expired') return '<span class="badge bad">منتهي</span>';
-    if (status === 'suspended') return '<span class="badge neutral">موقوف</span>';
+    if (status === 'active') return safeMarkup`<span class="badge good">نشط</span>`;
+    if (status === 'trial') return safeMarkup`<span class="badge ok">تجريبي</span>`;
+    if (status === 'expired') return safeMarkup`<span class="badge bad">منتهي</span>`;
+    if (status === 'suspended') return safeMarkup`<span class="badge neutral">موقوف</span>`;
+    if (status === 'pending') return safeMarkup`<span class="badge ok">بانتظار التفعيل</span>`;
 
-    return '<span class="badge neutral">غير محدد</span>';
+    return safeMarkup`<span class="badge neutral">غير محدد</span>`;
 }
 
 window.openSubscriptionEditor = function (subscriptionId) {
@@ -521,9 +501,9 @@ window.openSubscriptionEditor = function (subscriptionId) {
         restaurant.subscription_id;
 
     const reviewLink =
-        `${window.location.origin}/review?slug=${restaurant.slug}`;
+        `${window.location.origin}/review?slug=${encodeURIComponent(restaurant.slug || "")}`;
 
-    document.getElementById('adminRestaurantSummary').innerHTML = `
+    renderMarkup(document.getElementById('adminRestaurantSummary'), safeMarkup`
         <h3>${restaurant.restaurant_name || '-'}</h3>
 
         <div>📞 الهاتف: ${restaurant.user_phone || restaurant.restaurant_phone || '-'}</div>
@@ -543,19 +523,19 @@ window.openSubscriptionEditor = function (subscriptionId) {
 
             <button
             type="button"
-            onclick="copyAdminReviewLink('${reviewLink}')"
+            data-action="copyAdminReviewLink" data-arg="${reviewLink}"
             >
             نسخ الرابط
             </button>
         </div>
-        `;
+        `);
 
     const planSelect = document.getElementById('subscriptionPlan');
-    planSelect.innerHTML = adminPlans.map(plan => `
+    renderMarkup(planSelect, adminPlans.map(plan => safeMarkup`
     <option value="${plan.id}">
       ${plan.display_name} - ${plan.price} د.ل
     </option>
-  `).join('');
+  `));
 
     planSelect.value = restaurant.plan_id || '';
 
@@ -565,6 +545,7 @@ window.openSubscriptionEditor = function (subscriptionId) {
     document.getElementById('subscriptionStatus').value =
         restaurant.subscription_status || 'active';
 
+    document.getElementById('subscriptionPaymentAction').value = '';
     document.getElementById('paymentReference').value =
         restaurant.payment_reference || '';
 
@@ -609,6 +590,7 @@ async function saveSubscriptionChanges(e) {
     const subscriptionId = document.getElementById('subscriptionId').value;
 
     const payload = {
+        action: document.getElementById('subscriptionPaymentAction').value || undefined,
         plan_id: document.getElementById('subscriptionPlan').value,
         payment_status: document.getElementById('paymentStatus').value,
         status: document.getElementById('subscriptionStatus').value,
@@ -652,26 +634,26 @@ function renderAdminTools(restaurant) {
     const container = document.getElementById('adminToolsContainer');
     if (!container) return;
 
-    const reviewLink = `${window.location.origin}/review?slug=${restaurant.slug}`;
+    const reviewLink = `${window.location.origin}/review?slug=${encodeURIComponent(restaurant.slug || "")}`;
     const phone = restaurant.user_phone || restaurant.restaurant_phone || '';
 
-    container.innerHTML = `
+    renderMarkup(container, safeMarkup`
     <div class="admin-tools-grid">
       <a href="${reviewLink}" target="_blank" class="primary">🌍 فتح صفحة التقييم</a>
-      <button type="button" onclick="copyAdminReviewLink('${reviewLink}')">📋 نسخ الرابط</button>
+      <button type="button" data-action="copyAdminReviewLink" data-arg="${reviewLink}">📋 نسخ الرابط</button>
       <a href="tel:${phone}">📞 اتصال</a>
       <a href="https://wa.me/218${phone.replace(/^0/, '')}" target="_blank">✉ واتساب</a>
-      <button type="button" onclick="alert('سنضيف إعادة تعيين كلمة المرور لاحقاً')">🔑 إعادة تعيين كلمة المرور</button>
-      <button type="button" onclick="alert('سنضيف إيقاف الحساب لاحقاً')">🚫 إيقاف الحساب</button>
+      <button type="button" data-action="notice" data-arg="سنضيف إعادة تعيين كلمة المرور لاحقاً">🔑 إعادة تعيين كلمة المرور</button>
+      <button type="button" data-action="notice" data-arg="سنضيف إيقاف الحساب لاحقاً">🚫 إيقاف الحساب</button>
     </div>
-  `;
+  `);
 }
 
 async function loadRestaurantActivity(restaurantId) {
     const container = document.getElementById('adminActivityContainer');
     if (!container) return;
 
-    container.innerHTML = 'جاري تحميل سجل النشاط...';
+    renderMarkup(container, 'جاري تحميل سجل النشاط...');
 
     const result = await adminFetch(`/api/admin/restaurants/${restaurantId}/activity`);
     if (!result) return;
@@ -679,16 +661,15 @@ async function loadRestaurantActivity(restaurantId) {
     const { data } = result;
 
     if (!data.success || !data.logs.length) {
-        container.innerHTML = '<p style="color:var(--text-muted);">لا يوجد نشاط مسجل حتى الآن</p>';
+        renderMarkup(container, safeMarkup`<p style="color:var(--text-muted);">لا يوجد نشاط مسجل حتى الآن</p>`);
         return;
     }
 
-    container.innerHTML =
-        data.logs.map(log => `
+    renderMarkup(container, data.logs.map(log => safeMarkup`
         <div class="admin-activity-item">
             ${renderActivity(log)}
         </div>
-        `).join('');
+        `));
 }
 
 function formatActivityAction(action) {
@@ -697,21 +678,12 @@ function formatActivityAction(action) {
 }
 
 function renderActivity(log) {
-    let html = `
-    <div class="activity-title">
-      ${formatActivityAction(log.action)}
-    </div>
-  `;
-
-    if (
-        log.new_value &&
-        log.new_value.changes &&
-        log.new_value.changes.length
-    ) {
-        html += `<div class="activity-changes-list">`;
-
-        log.new_value.changes.forEach(change => {
-            html += `
+    const changes = Array.isArray(log.new_value?.changes) ? log.new_value.changes : [];
+    return safeMarkup`
+      <div class="activity-title">${formatActivityAction(log.action)}</div>
+      ${changes.length ? safeMarkup`
+        <div class="activity-changes-list">
+          ${changes.map(change => safeMarkup`
         <div class="activity-change-card">
           <div class="activity-field">
             ${translateField(change.field)}
@@ -729,21 +701,14 @@ function renderActivity(log) {
             </span>
           </div>
         </div>
-      `;
-        });
-
-        html += `</div>`;
-    }
-
-    html += `
-    <div class="activity-meta">
-      بواسطة: ${log.admin_username || '-'}
-      <br>
-      ${new Date(log.created_at).toLocaleString()}
-    </div>
-  `;
-
-    return html;
+          `)}
+        </div>
+      ` : ''}
+      <div class="activity-meta">
+        بواسطة: ${log.admin_username || '-'}<br>
+        ${new Date(log.created_at).toLocaleString()}
+      </div>
+    `;
 }
 
 function translateField(field) {
@@ -842,11 +807,7 @@ function translateValue(field, value) {
 window.downloadInvoice = function (subscriptionId) {
     const url = `/api/admin/subscriptions/${subscriptionId}/invoice`;
 
-    fetch(url, {
-        headers: {
-            Authorization: `Bearer ${adminToken}`
-        }
-    })
+    RateMeSession.request('admin', url)
         .then(async res => {
             if (!res.ok) {
                 const data = await res.json();
@@ -884,8 +845,7 @@ function showToast(msg, type) {
 
     toast.className = `toast ${type}`;
 
-    toast.innerHTML =
-        `<span>${type === 'success' ? '✔' : 'ℹ'} ${msg}</span>`;
+    renderMarkup(toast, safeMarkup`<span>${type === 'success' ? '✔' : 'ℹ'} ${msg}</span>`);
 
     container.appendChild(toast);
 

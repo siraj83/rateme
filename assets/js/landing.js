@@ -40,7 +40,7 @@
         if (logo && branding.logo_url) {
 
             logo.src =
-                branding.logo_url;
+                safeWebUrl(branding.logo_url);
 
             logo.style.display =
                 'block';

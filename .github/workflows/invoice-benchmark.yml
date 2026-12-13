@@ -1,0 +1,73 @@
+name: Invoice performance
+on:
+  workflow_dispatch:
+  push:
+    branches: [launch/invoice-performance]
+    paths:
+      - '.github/workflows/invoice-benchmark.yml'
+      - 'test/**'
+      - 'services/invoice*.js'
+      - 'templates/pdf/**'
+      - 'server.js'
+      - 'package-lock.json'
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 22]
+        mode: [standard, constrained]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: rateme_test
+          POSTGRES_PASSWORD: fixture-only
+          POSTGRES_DB: rateme_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U rateme_test -d rateme_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - name: Prepare PDF inspection
+        run: |
+          if ! command -v pdftotext >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq poppler-utils
+          fi
+          command -v pdffonts
+          command -v google-chrome
+      - name: Run synthetic HTTP benchmark
+        shell: bash
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          profiles=$(mktemp -d "${RUNNER_TEMP}/rateme-invoice.XXXXXXXX")
+          trap 'rmdir "$profiles"' EXIT
+          quotas=()
+          if [[ "$MODE" == constrained ]]; then quotas=(-p MemoryMax=2G -p CPUQuota=200%); fi
+          sudo systemd-run --quiet --pipe --wait --collect "${quotas[@]}" \
+            --uid="$(id -u)" --gid="$(id -g)" --working-directory="$PWD" \
+            -E "HOME=$HOME" -E "PATH=$PATH" -E "TMPDIR=$profiles" \
+            -E "CHROME_BIN=$(command -v google-chrome)" -E "INVOICE_BENCHMARK=$MODE" \
+            -E "TEST_DATABASE_URL=postgresql://rateme_test:fixture-only@127.0.0.1:5432/rateme_test" \
+            "$(command -v node)" --test test/launch.test.js
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: invoice-node-${{ matrix.node }}-${{ matrix.mode }}
+          path: invoice-benchmark-results.json
+          if-no-files-found: warn
+          retention-days: 7

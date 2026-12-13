@@ -24,19 +24,6 @@
         const headers =
             new Headers(options.headers || {});
 
-        const token =
-            localStorage.getItem('token');
-
-        if (
-            token &&
-            !headers.has('Authorization')
-        ) {
-            headers.set(
-                'Authorization',
-                `Bearer ${token}`
-            );
-        }
-
         const isFormData =
             options.body instanceof FormData;
 
@@ -56,7 +43,8 @@
         let response;
 
         try {
-            response = await fetch(
+            response = await RateMeSession.request(
+                'restaurant',
                 url,
                 requestOptions
             );
@@ -92,8 +80,6 @@
         }
 
         if (response.status === 401) {
-            localStorage.removeItem('token');
-            localStorage.removeItem('user');
 
             window.location.replace('/login');
 

@@ -59,7 +59,7 @@ async function loadPublicRestaurant() {
 
     const logo = document.getElementById('restaurantLogo');
     if (restaurant.logo_url) {
-      logo.src = restaurant.logo_url;
+      logo.src = safeWebUrl(restaurant.logo_url);
       logo.style.display = 'inline-block';
     } else {
       logo.style.display = 'none';
@@ -78,14 +78,14 @@ async function loadPublicRestaurant() {
 
 function renderProducts() {
   const grid = document.getElementById('productsGrid');
-  grid.innerHTML = '';
+  renderMarkup(grid, '');
 
   if (!currentProducts.length) {
-    grid.innerHTML = `
+    renderMarkup(grid, safeMarkup`
       <div class="card" style="text-align:center;">
         لا توجد منتجات حالياً
       </div>
-    `;
+    `);
     return;
   }
 
@@ -93,7 +93,7 @@ function renderProducts() {
     const card = document.createElement('div');
     card.className = 'prod-card';
 
-    card.innerHTML = `
+    renderMarkup(card, safeMarkup`
       <img
         src="${product.image_url || 'https://via.placeholder.com/300x200?text=Food'}"
         alt="${product.name}"
@@ -105,10 +105,10 @@ function renderProducts() {
         ${product.price || ''} د.ل
       </div>
 
-      <button class="btn" onclick="openReviewModal('${product.id}')">
+      <button class="btn" data-action="openReviewModal" data-arg="${product.id}">
         قيّم
       </button>
-    `;
+    `);
 
     grid.appendChild(card);
   });
@@ -130,9 +130,9 @@ function renderBranchesSelector() {
     window.currentBranches || [];
 
   // إعادة بناء قائمة الفروع
-  select.innerHTML = `
+  renderMarkup(select, safeMarkup`
     <option value="">اختر الفرع</option>
-  `;
+  `);
 
   branches.forEach(branch => {
     const option = document.createElement('option');
@@ -194,11 +194,11 @@ function initStarRatings() {
     const targetId = container.dataset.target;
     const input = document.getElementById(targetId);
 
-    container.innerHTML = '';
+    renderMarkup(container, '');
 
     for (let i = 1; i <= 5; i++) {
       const star = document.createElement('span');
-      star.innerHTML = '★';
+      renderMarkup(star, '★');
       star.dataset.value = i;
 
       star.addEventListener('click', () => {
@@ -251,8 +251,12 @@ function closeReviewModal() {
 
 document.getElementById('closeReview').addEventListener('click', closeReviewModal);
 
-document.getElementById('reviewForm').addEventListener('submit', async (e) => {
+const reviewForm = document.getElementById('reviewForm');
+let reviewSubmitting = false;
+
+reviewForm.addEventListener('submit', async (e) => {
   e.preventDefault();
+  if (reviewSubmitting) return;
 
   const productId = document.getElementById('reviewProdId').value;
 
@@ -292,7 +296,25 @@ document.getElementById('reviewForm').addEventListener('submit', async (e) => {
 
   };
 
+  const button = reviewForm.querySelector('[type="submit"]');
+  reviewSubmitting = true;
+  if (button) button.disabled = true;
   try {
+    const browserKey = 'rateme.review.browser';
+    let browser = localStorage.getItem(browserKey);
+    if (!browser) {
+      browser = crypto.randomUUID();
+      localStorage.setItem(browserKey, browser);
+    }
+    const requestKey = `rateme.review.request.${productId}`;
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(payload)));
+    const signature = Array.from(new Uint8Array(digest)).join(',');
+    const previous = JSON.parse(sessionStorage.getItem(requestKey) || 'null');
+    const requestId = previous?.signature === signature ? previous.id : crypto.randomUUID();
+    sessionStorage.setItem(requestKey, JSON.stringify({ signature, id: requestId }));
+    payload.device_token = browser;
+    payload.idempotency_key = requestId;
+
     const res = await fetch(`/api/products/${productId}/reviews`, {
       method: 'POST',
       headers: {
@@ -305,12 +327,13 @@ document.getElementById('reviewForm').addEventListener('submit', async (e) => {
 
     if (!data.success) {
       showToast(
-        Locale.REVIEWS.SEND_ERROR,
+        data.message || Locale.REVIEWS.SEND_ERROR,
         'error'
       );
       return;
     }
 
+    sessionStorage.removeItem(requestKey);
     document.getElementById('reviewForm').reset();
     closeReviewModal();
 
@@ -327,6 +350,9 @@ document.getElementById('reviewForm').addEventListener('submit', async (e) => {
         Locale.REVIEWS.SEND_ERROR,
         'error'
       );
+  } finally {
+    reviewSubmitting = false;
+    if (button) button.disabled = false;
   }
 });
 

@@ -13,6 +13,10 @@ async function getSettings() {
 
 async function updateSettings(data) {
   const current = await getSettings();
+  const trialDays = data.trial_days ?? current?.trial_days ?? 14;
+  if (!Number.isInteger(trialDays) || trialDays < 1 || trialDays > 365) {
+    throw Object.assign(new Error('مدة التجربة يجب أن تكون بين يوم و365 يومًا.'), { status: 400 });
+  }
 
   if (!current) {
     const result = await db.query(
@@ -50,7 +54,7 @@ async function updateSettings(data) {
         data.currency_code || 'LYD',
         data.invoice_prefix || 'INV',
         data.invoice_footer || null,
-        data.trial_days || 7
+        trialDays
       ]
     );
 
@@ -91,7 +95,7 @@ async function updateSettings(data) {
       data.currency_code,
       data.invoice_prefix,
       data.invoice_footer,
-      data.trial_days,
+      trialDays,
       current.id
     ]
   );

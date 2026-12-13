@@ -386,7 +386,7 @@
     <div class="modal-content" style="max-width:800px;">
       <div class="modal-header">
         <h3>تقييمات المنتج</h3>
-        <button class="close-modal" onclick="closeReviewsModal()">×</button>
+        <button class="close-modal" data-action="closeReviewsModal">×</button>
       </div>
       <div style="display:flex; gap:10px; margin-bottom:15px; flex-wrap:wrap;">
         <select id="reviewsPeriodFilter" style="padding:10px; border-radius:8px;">
@@ -411,7 +411,9 @@
 
   <!-- QR -->
   <!-- Libraries -->
-  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script src="/assets/js/common/markup.js"></script>
+    <script src="/assets/js/common/session.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 
   <script src="https://unpkg.com/qr-code-styling@1.9.2/lib/qr-code-styling.js"></script>
 
