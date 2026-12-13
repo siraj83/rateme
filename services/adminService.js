@@ -2,37 +2,24 @@ const { guardSql } = require('./writeFreeze');
 const db = require('../db');
 
 async function getDashboardStats() {
-    const restaurants = await db.query(`SELECT COUNT(*) FROM restaurants`);
-
-    const activeSubscriptions = await db.query(`
-    SELECT COUNT(*)
-    FROM subscriptions
-    WHERE status = 'active'
-  `);
-
-    const expiredSubscriptions = await db.query(`
-    SELECT COUNT(*)
-    FROM subscriptions
-    WHERE status = 'expired'
-  `);
-
-    const pendingPayments = await db.query(`
-    SELECT COUNT(*)
-    FROM subscriptions
-    WHERE payment_status = 'pending'
-  `);
-
-    const users = await db.query(`
-    SELECT COUNT(*)
-    FROM users
-  `);
+    const { rows: [stats] } = await db.query(`
+        SELECT (SELECT COUNT(*) FROM restaurants) AS restaurants,
+               (SELECT COUNT(*) FROM users) AS users,
+               subscription_counts.*
+        FROM (
+            SELECT COUNT(*) FILTER (WHERE status = 'active') AS active_subscriptions,
+                   COUNT(*) FILTER (WHERE status = 'expired') AS expired_subscriptions,
+                   COUNT(*) FILTER (WHERE payment_status = 'pending') AS pending_payments
+            FROM subscriptions
+        ) AS subscription_counts
+    `);
 
     return {
-        restaurants: Number(restaurants.rows[0].count),
-        users: Number(users.rows[0].count),
-        active_subscriptions: Number(activeSubscriptions.rows[0].count),
-        expired_subscriptions: Number(expiredSubscriptions.rows[0].count),
-        pending_payments: Number(pendingPayments.rows[0].count)
+        restaurants: Number(stats.restaurants),
+        users: Number(stats.users),
+        active_subscriptions: Number(stats.active_subscriptions),
+        expired_subscriptions: Number(stats.expired_subscriptions),
+        pending_payments: Number(stats.pending_payments)
     };
 }
 
@@ -93,35 +80,24 @@ async function getRestaurants() {
 }
 
 async function getPlans() {
-    const plansResult = await db.query(`
-    SELECT *
-    FROM plans
-    ORDER BY price ASC
-  `);
+    const { rows } = await db.query(`
+        SELECT p.*,
+               (
+                   SELECT json_agg(json_build_object('key', f.feature_key, 'value', f.feature_value))
+                   FROM plan_features f
+                   WHERE f.plan_id = p.id
+               ) AS feature_rows
+        FROM plans p
+        ORDER BY p.price ASC
+    `);
 
-    const featuresResult = await db.query(`
-    SELECT
-      plan_id,
-      feature_key,
-      feature_value
-    FROM plan_features
-  `);
-
-    const plans = plansResult.rows.map(plan => {
-        const features = featuresResult.rows
-            .filter(f => f.plan_id === plan.id)
-            .reduce((acc, f) => {
-                acc[f.feature_key] = f.feature_value;
-                return acc;
-            }, {});
-
-        return {
-            ...plan,
-            features
-        };
-    });
-
-    return plans;
+    return rows.map(({ feature_rows, ...plan }) => ({
+        ...plan,
+        features: (feature_rows || []).reduce((features, feature) => {
+            features[feature.key] = feature.value;
+            return features;
+        }, {})
+    }));
 }
 
 async function updatePlan(planId, data) {
