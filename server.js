@@ -17,10 +17,12 @@ const platformSettingsService = require('./services/platformSettingsService');
 const { createInvoiceQueue, invoiceError } = require('./services/invoiceQueue');
 const { renderInvoice } = require('./services/invoiceRenderer');
 const invoiceResourceGuard = require('./services/invoiceResourceGuard');
+const sensitiveResponseCache = require('./middleware/sensitiveResponseCache');
 const invoiceQueue = createInvoiceQueue();
 const app = express();
 // الوثوق بـ Nginx المحلي فقط
 app.set('trust proxy', 'loopback');
+app.use(sensitiveResponseCache);
 const path = require('path');
 
 function createSlug(value) {
