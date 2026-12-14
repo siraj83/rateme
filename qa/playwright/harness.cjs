@@ -24,7 +24,9 @@ async function audit(label, verify) {
     const out = join(cfg.artifacts, label);
     await mkdir(out, { recursive: true, mode: 0o700 });
     const entries = [], network = [], faults = [];
+    let currentCheck;
     async function check(name, action) {
+        currentCheck = name;
         const start = performance.now();
         try {
             await action();
@@ -37,12 +39,18 @@ async function audit(label, verify) {
         }
     }
     function capture(page, origin) {
+        const context = () => ({ check: currentCheck, page: routeGroup(page.url()) });
+        const source = value => {
+            const match = /(?:\/assets\/js\/)([a-zA-Z0-9/_-]+\.js)(?::(\d+))?(?::(\d+))?/.exec(value || '');
+            return match ? [match[1], match[2], match[3]].filter(Boolean).join(':') : undefined;
+        };
         page.on('response', async response => {
             const url = new URL(response.url());
             const local = url.origin === origin;
             if (response.status() >= 400) {
                 faults.push({ type: 'http-error', scope: local ? 'application' : 'external',
-                    route: local ? routeGroup(url) : 'external-resource', status: response.status() });
+                    route: local ? routeGroup(url) : 'external-resource', status: response.status(),
+                    resourceType: response.request().resourceType(), ...context() });
             }
             if (!local) return;
             const req = response.request();
@@ -57,16 +65,23 @@ async function audit(label, verify) {
             const category = /ERR_ABORTED/.test(reason) ? 'aborted'
                 : /ERR_(?:CONNECTION|NAME|TIMED_OUT|CERT)/.test(reason) ? 'transport' : 'other';
             faults.push({ type: 'requestfailed', category, scope: local ? 'application' : 'external',
-                route: local ? routeGroup(request.url()) : 'external-resource' });
+                route: local ? routeGroup(request.url()) : 'external-resource', resourceType: request.resourceType(), ...context() });
         });
-        page.on('pageerror', () => faults.push({ type: 'pageerror' }));
+        page.on('pageerror', error => faults.push({ type: 'pageerror',
+            category: ['Error', 'TypeError', 'ReferenceError', 'SyntaxError'].includes(error.name) ? error.name : 'other',
+            source: source(error.stack), ...context() }));
         page.on('console', message => {
             if (message.type() !== 'error') return;
             const detail = message.text();
             const category = /font|OTS parsing/i.test(detail) ? 'font'
                 : /content security policy/i.test(detail) ? 'csp'
                 : /failed to load resource|net::/i.test(detail) ? 'resource' : 'unclassified';
-            faults.push({ type: 'console-error', category });
+            const location = message.location();
+            const transport = /net::(ERR_[A-Z_]+)/.exec(detail)?.[1];
+            faults.push({ type: 'console-error', category, source: source(location.url),
+                transport: ['ERR_ABORTED', 'ERR_NAME_NOT_RESOLVED', 'ERR_CONNECTION_REFUSED',
+                    'ERR_CERT_AUTHORITY_INVALID', 'ERR_INTERNET_DISCONNECTED', 'ERR_FAILED'].includes(transport)
+                    ? transport : undefined, ...context() });
         });
     }
     let browser;
@@ -97,6 +112,8 @@ async function audit(label, verify) {
             out[key] = (out[key] || 0) + 1;
             return out;
         }, {})));
+        console.log('QA sanitized isolated JavaScript faults',
+            JSON.stringify(faults.filter(fault => fault.type === 'pageerror' || fault.category === 'unclassified')));
         for (const x of entries) console.log('QA', x.status, x.name, x.ms + ' ms', x.error || '');
     }
     assert.ok(entries.length && entries.every(x => x.status === 'PASS'), 'One or more browser checks failed; inspect QA report');
@@ -175,6 +192,21 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                 assert.equal(response.status(), status);
                 assert.equal(response.headers()['cache-control'], 'no-store');
                 return response;
+            }
+            for (const [label, viewport] of Object.entries(cfg.viewports)) {
+                await check('isolated public pages RTL and width ' + label, async () => {
+                    const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport });
+                    try {
+                        const page = await context.newPage();
+                        capture(page, origin);
+                        for (const route of ['/', '/register', '/login', '/admin-login']) {
+                            assert.equal((await page.goto(origin + route, { waitUntil: 'domcontentloaded' })).status(), 200);
+                            const bounds = await geometry(page);
+                            assert.equal(bounds.direction, 'rtl');
+                            assert.ok(bounds.content <= bounds.width + 1);
+                        }
+                    } finally { await context.close(); }
+                });
             }
             await check('restaurant sign-in, protected reads, UI navigation and logout', async () => {
                 const { context, page } = await open();
@@ -574,6 +606,73 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                 }, { createRejected: true, updateRejected: true, persisted: 0 });
             });
 
+            await check('restaurant logo uploads, persists, replaces and removes through the browser', async () => {
+                const { context, page } = await open();
+                const sharp = require('sharp');
+                const start = storageCalls.length;
+                const keyOf = value => new URL(value).pathname.split('/fixture-images/')[1];
+                try {
+                    await context.route('https://staging-storage.invalid/**', async route => {
+                        const key = keyOf(route.request().url());
+                        const upload = storageCalls.slice(start).find(call => call.method === 'POST' && call.path.endsWith('/' + key));
+                        if (!upload) return route.abort();
+                        const bytes = upload.body instanceof FormData
+                            ? Buffer.from(await [...upload.body.values()].find(value => value instanceof Blob).arrayBuffer())
+                            : Buffer.from(upload.body);
+                        assert.equal((await sharp(bytes).metadata()).format, 'webp');
+                        await route.fulfill({ contentType: 'image/webp', body: bytes });
+                    });
+                    await signIn(page, 'restaurant');
+                    const showRestaurant = () => page.locator('[data-section=restaurantSection]').click();
+                    await showRestaurant();
+                    await page.waitForFunction(() => Boolean(document.querySelector('#restaurantName')?.value));
+                    const file = page.locator('#restaurantLogoFile');
+                    const submit = () => page.locator('#saveRestaurantBtn').click();
+                    for (const [name, mimeType, buffer, message] of [
+                        ['invalid.gif', 'image/gif', Buffer.from('synthetic'), /صيغة الملف غير مدعومة/],
+                        ['oversized.png', 'image/png', Buffer.alloc(5 * 1024 * 1024 + 1), /حجم الصورة يتجاوز/]
+                    ]) {
+                        await file.setInputFiles({ name, mimeType, buffer });
+                        await submit();
+                        await page.getByText(message).waitFor({ state: 'visible' });
+                    }
+                    assert.equal(storageCalls.length, start);
+                    async function save() {
+                        const [response] = await Promise.all([
+                            page.waitForResponse(r => r.request().method() === 'PUT' && r.url().endsWith('/api/restaurant/me')),
+                            submit()
+                        ]);
+                        assert.equal(response.status(), 200);
+                        return (await response.json()).restaurant;
+                    }
+                    async function putLogo(color) {
+                        const buffer = await sharp({ create: { width: 80, height: 80, channels: 3, background: color } }).png().toBuffer();
+                        await file.setInputFiles({ name: 'logo.png', mimeType: 'image/png', buffer });
+                        return save();
+                    }
+                    const first = await putLogo('navy');
+                    const decoded = id => page.waitForFunction(selector => {
+                        const image = document.querySelector(selector);
+                        return image?.complete && image.naturalWidth === 80;
+                    }, id);
+                    await decoded('#restaurantLogoPreview');
+                    await page.reload();
+                    await showRestaurant();
+                    await decoded('#restaurantLogoPreview');
+                    await page.goto(origin + '/review?slug=' + encodeURIComponent(first.slug));
+                    await decoded('#restaurantLogo');
+                    await page.goto(origin + '/dashboard');
+                    await showRestaurant();
+                    await decoded('#restaurantLogoPreview');
+                    const second = await putLogo('orange');
+                    assert.notEqual(first.logo_url, second.logo_url);
+                    await page.getByRole('checkbox', { name: 'إزالة الشعار الحالي عند الحفظ' }).check();
+                    assert.equal((await save()).logo_url, null);
+                    const removals = storageCalls.slice(start).filter(call => call.method === 'DELETE')
+                        .flatMap(call => JSON.parse(call.body).prefixes);
+                    assert.deepEqual(removals, [first, second].map(item => keyOf(item.logo_url)));
+                } finally { await context.close(); }
+            });
             await check('browser uploads, replaces and removes a product image in disposable Storage', async () => {
                 const { context, page } = await open();
                 const sharp = require('sharp');

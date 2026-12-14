@@ -162,11 +162,6 @@
 
         try {
 
-            const uploadedLogoUrl =
-                await uploadImage(
-                    'restaurantLogoFile'
-                );
-
             const name =
                 document
                     .getElementById(
@@ -220,15 +215,6 @@
                         ?.value
                         .trim() || null,
 
-                logo_url:
-                    uploadedLogoUrl ||
-                    document
-                        .getElementById(
-                            'restaurantLogo'
-                        )
-                        ?.value ||
-                    null,
-
                 phone: null
             };
 
@@ -237,6 +223,11 @@
                 return;
             }
 
+
+            const removal = document.getElementById('removeRestaurantLogo');
+            const logoFile = document.getElementById('restaurantLogoFile');
+            payload.logo_url = removal.checked ? null :
+                await uploadImage('restaurantLogoFile') || document.getElementById('restaurantLogo').value || null;
 
             const data = await apiRequest(
                 '/api/restaurant/me',
@@ -249,6 +240,9 @@
                         )
                 }
             );
+
+            removal.checked = false;
+            logoFile.value = '';
 
             const restaurant =
                 data.restaurant;
