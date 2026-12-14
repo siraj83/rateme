@@ -139,7 +139,7 @@ async function publicAudit() {
     });
 }
 
-async function fixtureAudit({ app, api, admin, tenant, other, product, branch, db }) {
+async function fixtureAudit({ app, api, admin, tenant, other, product, branch, db, storageCalls }) {
     assert.equal(process.env.QA_PLAYWRIGHT_FIXTURE, '1');
     assert.equal(new URL(process.env.TEST_DATABASE_URL).hostname, '127.0.0.1');
     const tls = process.env.FINAL_ACCEPTANCE_TLS_DIR;
@@ -526,7 +526,9 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                     const get = async path => (await endpoint(context, path, 200)).json();
                     const dashboard = await get('/api/dashboard/stats');
                     const branches = await get('/api/dashboard/branch-stats');
-                    const unrated = await get('/api/products/' + empty.id + '/rating-summary');
+                    const publicSummary = await context.request.get(origin + '/api/products/' + empty.id + '/rating-summary');
+                    assert.equal(publicSummary.status(), 200);
+                    const unrated = await publicSummary.json();
                     const oldReviews = '/api/products/' + best.id + '/reviews';
                     const all = await get(oldReviews);
                     const filtered = await get(oldReviews + '?period=month');
@@ -556,6 +558,66 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                     updateRejected: [400, 422].includes(update.status),
                     persisted
                 }, { createRejected: true, updateRejected: true, persisted: 0 });
+            });
+
+            await check('browser uploads, replaces and removes a product image in disposable Storage', async () => {
+                const { context, page } = await open();
+                const sharp = require('sharp');
+                const name = 'Synthetic product image QA';
+                const storedBytes = async call => call.body instanceof FormData
+                    ? Buffer.from(await [...call.body.values()].find(value => value instanceof Blob).arrayBuffer())
+                    : Buffer.from(call.body);
+                const start = storageCalls.length;
+                try {
+                    await context.route('https://staging-storage.invalid/**', async route => {
+                        const key = new URL(route.request().url()).pathname.split('/fixture-images/')[1];
+                        const upload = storageCalls.slice(start).find(call => call.method === 'POST' && call.path.endsWith('/' + key));
+                        if (!upload) return route.abort();
+                        await route.fulfill({ contentType: 'image/webp', body: await storedBytes(upload) });
+                    });
+                    await signIn(page, 'restaurant');
+                    await page.locator('[data-section=productsSection]').click();
+                    await page.getByRole('button', { name: 'إضافة منتج' }).click();
+                    const modal = page.locator('#productModal');
+                    await modal.locator('#prodName').fill(name);
+                    await modal.locator('#prodPrice').fill('0');
+                    const row = page.getByRole('row').filter({ hasText: name });
+                    async function saveImage(color, method) {
+                        const buffer = await sharp({ create: { width: 1500, height: 100, channels: 3, background: color } }).png().toBuffer();
+                        await modal.locator('input[type=file]').setInputFiles({ name: 'fixture.png', mimeType: 'image/png', buffer });
+                        const [saved] = await Promise.all([
+                            page.waitForResponse(response => response.request().method() === method &&
+                                new URL(response.url()).pathname.startsWith('/api/products')),
+                            modal.getByRole('button', { name: 'حفظ المنتج' }).click()
+                        ]);
+                        assert.equal(saved.status(), 200);
+                        const { product: item } = await saved.json();
+                        assert.equal(Number(item.price), 0);
+                        const key = new URL(item.image_url).pathname.split('/fixture-images/')[1];
+                        const savedCall = storageCalls.slice(start).find(call => call.method === 'POST' && call.path.endsWith('/' + key));
+                        assert.ok(savedCall);
+                        const meta = await sharp(await storedBytes(savedCall)).metadata();
+                        assert.deepEqual([meta.format, meta.width], ['webp', 1200]);
+                        await modal.waitFor({ state: 'hidden' });
+                        await page.waitForFunction(url => [...document.images].some(image =>
+                            image.src === url && image.complete && image.naturalWidth === 1200), item.image_url);
+                        return item;
+                    }
+                    const first = await saveImage('navy', 'POST');
+                    await row.getByRole('button', { name: 'تعديل' }).click();
+                    const second = await saveImage('orange', 'PUT');
+                    assert.notEqual(first.image_url, second.image_url);
+                    await row.getByRole('button', { name: 'حذف', exact: true }).click();
+                    const [removed] = await Promise.all([
+                        page.waitForResponse(response => response.request().method() === 'DELETE' &&
+                            response.url().endsWith('/api/products/' + second.id)),
+                        page.locator('#confirmModal').getByRole('button', { name: 'نعم، احذف' }).click()
+                    ]);
+                    assert.equal(removed.status(), 200);
+                    const removals = storageCalls.slice(start).filter(call => call.method === 'DELETE')
+                        .flatMap(call => JSON.parse(call.body).prefixes);
+                    assert.deepEqual(removals, [first, second].map(item => new URL(item.image_url).pathname.split('/fixture-images/')[1]));
+                } finally { await context.close(); }
             });
 
         });
