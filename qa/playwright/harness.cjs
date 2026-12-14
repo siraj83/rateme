@@ -306,6 +306,31 @@ async function fixtureAudit({ app, api, admin, tenant, product, branch, db }) {
                     assert.equal((await api('/api/admin/dashboard', { token: admin })).status, 200);
                 } finally { await context.close(); }
             });
+            await check('mixed historical and new review averages without early rounding', async () => {
+                const { randomUUID } = require('node:crypto');
+                const historical = [1, 2, 2];
+                await db.query(`
+                    INSERT INTO reviews(product_id,branch_id,device_token,idempotency_key,rating,
+                        taste_rating,presentation_rating,price_rating,customer_name,created_at)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'Synthetic historical QA',now()-interval '3 days')
+                `, [product.id, branch.id, randomUUID(), randomUUID(), Math.round(5/3), ...historical]);
+                const productSummary = await api('/api/products/' + product.id + '/rating-summary');
+                const result = productSummary.json.summary;
+                const expected = (5 + 5 + 5 + historical.reduce((sum, value) => sum + value, 0)) / 6;
+                const rounded = Math.round(expected * 100) / 100;
+                assert.equal(Number(result.total_reviews), 2);
+                assert.equal(Number(result.avg_taste), 3);
+                assert.equal(Number(result.avg_presentation), 3.5);
+                assert.equal(Number(result.avg_price), 3.5);
+                const restaurant = (await api('/api/dashboard/stats', { token: tenant.token })).json;
+                const branches = (await api('/api/dashboard/branch-stats', { token: tenant.token })).json.branches;
+                assert.equal(Number(restaurant.stats.total_reviews), 2);
+                assert.equal(restaurant.bestProduct.name, 'Fixture product');
+                console.log('QA analytics overall actual/expected', Number(result.avg_rating), rounded,
+                    'restaurant', Number(restaurant.stats.avg_rating),
+                    'branch', Number(branches.find(x => x.id === branch.id).avg_rating));
+                assert.equal(Number(result.avg_rating), rounded);
+            });
         });
     } finally {
         await new Promise(resolve => server.close(resolve));
