@@ -119,7 +119,7 @@ async function publicAudit() {
     });
 }
 
-async function fixtureAudit({ app, api, admin, tenant, product, branch }) {
+async function fixtureAudit({ app, api, admin, tenant, product, branch, db }) {
     assert.equal(process.env.QA_PLAYWRIGHT_FIXTURE, '1');
     assert.equal(new URL(process.env.TEST_DATABASE_URL).hostname, '127.0.0.1');
     const tls = process.env.FINAL_ACCEPTANCE_TLS_DIR;
@@ -185,6 +185,64 @@ async function fixtureAudit({ app, api, admin, tenant, product, branch }) {
                     await endpoint(context, '/api/admin/dashboard', 401);
                 } finally { await context.close(); }
             });
+            await check('hidden product status remains visible to its owner', async () => {
+                const { context, page } = await open();
+                await db.query('UPDATE products SET is_visible=false WHERE id=$1', [product.id]);
+                try {
+                    await signIn(page, 'restaurant');
+                    await page.locator('[data-section=productsSection]').click();
+                    const badge = page.locator('#productsTableBody .status-badge.hidden').first();
+                    await badge.waitFor({ state: 'attached' });
+                    if (!await badge.isVisible()) {
+                        await page.screenshot({ path: join(out, 'hidden-product-status.png') });
+                    }
+                    assert.ok(await badge.isVisible(), 'The hidden item must display a status badge');
+                } finally {
+                    await context.close();
+                    await db.query('UPDATE products SET is_visible=true WHERE id=$1', [product.id]);
+                }
+            });
+            async function registerInBrowser(context, page, phone, password) {
+                await page.goto(origin + '/register?plan=basic');
+                await page.locator('#restaurantName').fill('Synthetic QA registration');
+                await page.locator('#phone').fill(phone);
+                await page.locator('#password').fill(password);
+                await page.locator('#confirmPassword').fill(password);
+                const [created] = await Promise.all([
+                    page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith('/api/register')),
+                    page.locator('#registerBtn').click()
+                ]);
+                return created.status();
+            }
+            await check('registration, automatic main branch, configured seven-day trial and duplicate phone', async () => {
+                await db.query('UPDATE platform_settings SET trial_days=7');
+                const { context, page } = await open();
+                try {
+                    assert.equal(await registerInBrowser(context, page, '0910000113', 'Synthetic-QA-431!'), 200);
+                    await page.waitForURL('**/dashboard');
+                    const list = await (await endpoint(context, '/api/branches', 200)).json();
+                    assert.equal(list.branches.filter(x => x.is_main).length, 1);
+                    const trial = (await (await endpoint(context, '/api/subscription', 200)).json()).subscription;
+                    assert.equal(trial.status, 'trial');
+                    assert.equal((Date.parse(trial.ends_at) - Date.parse(trial.starts_at)) / 86400000, 7);
+                    const second = await open();
+                    try {
+                      assert.equal(await registerInBrowser(second.context, second.page, '0910000113', 'Synthetic-QA-431!'), 409);
+                    } finally { await second.context.close(); }
+                } finally { await context.close(); }
+            });
+            for (const [name, phone, password] of [
+                ['invalid phone', 'fixture-invalid-phone', 'Synthetic-QA-431!'],
+                ['weak password', '0910000114', 'x']
+            ]) {
+                await check('registration rejects ' + name, async () => {
+                    const { context, page } = await open();
+                    try {
+                        const status = await registerInBrowser(context, page, phone, password);
+                        assert.ok([400, 422].includes(status), 'Expected validation to reject synthetic input');
+                    } finally { await context.close(); }
+                });
+            }
             const links = {};
             const qrCases = [
                 ['restaurant', '[data-section=qrSection]', '#restaurantQrContainer', '#downloadQrBtn'],

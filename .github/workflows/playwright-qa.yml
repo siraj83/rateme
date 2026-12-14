@@ -28,7 +28,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
-      QA_ARTIFACT_DIR: ${{ runner.temp }}/rateme-qa-evidence
+      QA_ARTIFACT_DIR: ${{ github.workspace }}/qa-evidence
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

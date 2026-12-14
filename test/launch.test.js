@@ -449,7 +449,7 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
     const { rows: [product] } = await db.query("INSERT INTO products (restaurant_id, name) VALUES ($1, 'Fixture product') RETURNING id", [tenant.restaurant]);
     if (process.env.QA_PLAYWRIGHT_FIXTURE === '1') {
         await t.test('independent browser journeys on disposable PostgreSQL', async () => {
-            await require('../qa/playwright/harness.cjs').fixtureAudit({ app, api, admin, tenant, product, branch });
+            await require('../qa/playwright/harness.cjs').fixtureAudit({ app, api, admin, tenant, product, branch, db });
         });
         return;
     }
