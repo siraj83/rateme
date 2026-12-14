@@ -39,7 +39,12 @@ async function audit(label, verify) {
     function capture(page, origin) {
         page.on('response', async response => {
             const url = new URL(response.url());
-            if (url.origin !== origin) return;
+            const local = url.origin === origin;
+            if (response.status() >= 400) {
+                faults.push({ type: 'http-error', scope: local ? 'application' : 'external',
+                    route: local ? routeGroup(url) : 'external-resource', status: response.status() });
+            }
+            if (!local) return;
             const req = response.request();
             await response.finished().catch(() => {});
             const timing = req.timing();
@@ -48,11 +53,20 @@ async function audit(label, verify) {
         });
         page.on('requestfailed', request => {
             const local = new URL(request.url()).origin === origin;
-            faults.push({ type: 'requestfailed', route: local ? routeGroup(request.url()) : 'external-resource' });
+            const reason = request.failure()?.errorText || '';
+            const category = /ERR_ABORTED/.test(reason) ? 'aborted'
+                : /ERR_(?:CONNECTION|NAME|TIMED_OUT|CERT)/.test(reason) ? 'transport' : 'other';
+            faults.push({ type: 'requestfailed', category, scope: local ? 'application' : 'external',
+                route: local ? routeGroup(request.url()) : 'external-resource' });
         });
         page.on('pageerror', () => faults.push({ type: 'pageerror' }));
         page.on('console', message => {
-            if (message.type() === 'error') faults.push({ type: 'console-error' });
+            if (message.type() !== 'error') return;
+            const detail = message.text();
+            const category = /font|OTS parsing/i.test(detail) ? 'font'
+                : /content security policy/i.test(detail) ? 'csp'
+                : /failed to load resource|net::/i.test(detail) ? 'resource' : 'unclassified';
+            faults.push({ type: 'console-error', category });
         });
     }
     let browser;
@@ -79,7 +93,8 @@ async function audit(label, verify) {
             '<p>Redacted browser evidence and requests above 6 seconds are in result.json.</p>');
         console.log('QA measured slow requests', JSON.stringify(result.slowRequests));
         console.log('QA redacted browser faults', JSON.stringify(result.faults.reduce((out, x) => {
-            out[x.type] = (out[x.type] || 0) + 1;
+            const key = [x.type, x.scope, x.category, x.status].filter(Boolean).join('/');
+            out[key] = (out[key] || 0) + 1;
             return out;
         }, {})));
         for (const x of entries) console.log('QA', x.status, x.name, x.ms + ' ms', x.error || '');
@@ -196,7 +211,7 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                 try {
                     await signIn(page, 'restaurant');
                     await page.locator('[data-section=productsSection]').click();
-                    const badge = page.locator('#productsTableBody .status-badge.hidden').first();
+                    const badge = page.getByRole('row').filter({ hasText: 'Fixture product' }).getByText('مخفي', { exact: true });
                     await badge.waitFor({ state: 'attached' });
                     if (!await badge.isVisible()) {
                         await page.screenshot({ path: join(out, 'hidden-product-status.png') });
@@ -281,6 +296,19 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                 assert.equal(first.status, 200);
                 assert.ok([200, 400, 403, 409].includes(second.status));
             });
+            for (const [label, size] of Object.entries(cfg.viewports)) {
+                await check('authenticated dashboard layout ' + label, async () => {
+                    const { context, page } = await open();
+                    try {
+                        await page.setViewportSize(size);
+                        await signIn(page, 'restaurant');
+                        await endpoint(context, '/api/dashboard/stats', 200);
+                        const bounds = await geometry(page);
+                        assert.equal(bounds.direction, 'rtl');
+                        assert.ok(bounds.content <= bounds.width + 1, 'Horizontal overflow');
+                    } finally { await context.close(); }
+                });
+            }
             const links = {};
             const qrCases = [
                 ['restaurant', '[data-section=qrSection]', '#restaurantQrContainer', '#downloadQrBtn'],
@@ -344,6 +372,27 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                     assert.equal((await api('/api/admin/dashboard', { token: admin })).status, 200);
                 } finally { await context.close(); }
             });
+            for (const [label, params] of [
+                ['missing restaurant', ''],
+                ['unknown restaurant', '?slug=synthetic-unknown-qa'],
+                ['unknown branch', null]
+            ]) {
+                await check('invalid review link displays explanatory state: ' + label, async () => {
+                    const { context, page } = await open();
+                    try {
+                        const url = new URL('/review' + (params || ''), origin);
+                        if (params === null) {
+                            const own = await api('/api/restaurant/me', { token: tenant.token });
+                            url.searchParams.set('slug', own.json.restaurant.slug);
+                            url.searchParams.set('branch', '99999999');
+                        }
+                        await page.goto(url.href);
+                        await page.getByText(/لم يتم العثور|الرابط غير صالح|غير موجود|لا يمكن العثور/).first()
+                            .waitFor({ state: 'visible' });
+                        assert.equal(await page.locator('[data-action=openReviewModal]').count(), 0);
+                    } finally { await context.close(); }
+                });
+            }
             await check('mixed historical and new review averages without early rounding', async () => {
                 const { randomUUID } = require('node:crypto');
                 const historical = [1, 2, 2];
@@ -367,7 +416,26 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                 console.log('QA analytics overall actual/expected', Number(result.avg_rating), rounded,
                     'restaurant', Number(restaurant.stats.avg_rating),
                     'branch', Number(branches.find(x => x.id === branch.id).avg_rating));
-                assert.equal(Number(result.avg_rating), rounded);
+                assert.deepEqual({
+                    product: Number(result.avg_rating),
+                    restaurant: Number(restaurant.stats.avg_rating),
+                    branch: Number(branches.find(x => x.id === branch.id).avg_rating)
+                }, { product: rounded, restaurant: rounded, branch: rounded });
+            });
+            await check('reject negative product price on creation and update', async () => {
+                const path = '/api/products/' + product.id;
+                const body = { name: 'Synthetic negative price QA', price: -5, is_visible: true };
+                const create = await api('/api/products', { method: 'POST', token: tenant.token, body });
+                const update = await api(path, { method: 'PUT', token: tenant.token, body });
+                const own = await api('/api/products', { token: tenant.token });
+                assert.equal(own.status, 200);
+                const persisted = own.json.products.filter(item => Number(item.price) === -5).length;
+                console.log('QA negative price synthetic HTTP create/update/persisted', create.status, update.status, persisted);
+                assert.deepEqual({
+                    createRejected: [400, 422].includes(create.status),
+                    updateRejected: [400, 422].includes(update.status),
+                    persisted
+                }, { createRejected: true, updateRejected: true, persisted: 0 });
             });
         });
     } finally {
