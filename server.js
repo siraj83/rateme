@@ -476,13 +476,10 @@ app.post('/api/login', restaurantLoginLimiter, sessions.protect('guest'), async 
     try {
         const { phone, password } = req.body;
 
-        const lookup = candidate => db.withContext({ scope: 'restaurant_login', phone: candidate },
+        const literalPhone = typeof phone === 'string' ? phone : '';
+        const result = await db.withContext({ scope: 'restaurant_login', phone: literalPhone },
             () => db.query('SELECT * FROM rateme_access.restaurant_credentials()'));
-        const original = typeof phone === 'string' ? phone : '';
-        const normalized = normalizePhone(original);
-        const result = await lookup(original);
-        const user = result.rows[0] || (normalized && normalized !== original
-            ? (await lookup(normalized)).rows[0] : undefined);
+        const user = result.rows.length === 1 ? result.rows[0] : undefined;
         const submitted = typeof password === 'string' ? password : '';
         const passwordValid = await bcrypt.compare(submitted, user?.password_hash || missingRestaurantPasswordHash);
         if (!user || typeof password !== 'string' || !passwordValid) {
@@ -1480,7 +1477,7 @@ app.post('/api/register', registerLimiter, writeFreeze.requireOpen, sessions.pro
     const phone = normalizePhone(req.body?.phone);
     if (!phone || !validNewPassword(req.body?.password)) {
         return _res.status(400).json({ success: false,
-            message: 'أدخل رقم هاتف ليبي صالحاً وكلمة مرور من 12 حرفاً على الأقل، تضم حروفاً وأرقاماً أو رموزاً.' });
+            message: 'أدخل رقم هاتف ليبي صالحاً وكلمة مرور من 8 محارف على الأقل، تضم حروفاً وأرقاماً أو رموزاً.' });
     }
     req.body.phone = phone;
     req.registrationId = randomUUID();
@@ -1650,8 +1647,10 @@ app.post('/api/register', registerLimiter, writeFreeze.requireOpen, sessions.pro
         try { await client?.query('ROLLBACK'); } catch { discard = true; }
         if (writeFreeze.isUnavailable(error)) return writeFreeze.unavailable(res);
 
-        console.error(error);
-
+        if (error.code === '23505' && error.constraint === 'reserved_registration_phones_pkey') {
+            return res.status(409).json({ success: false, message: 'رقم الهاتف مستخدم مسبقاً' });
+        }
+        console.error('Registration failed:', error.code);
         res.status(500).json({
             success: false,
             message: 'تعذّر تنفيذ الطلب.'
@@ -1702,10 +1701,12 @@ app.get('/api/branches', authenticate, async (req, res) => {
 app.post('/api/branches', authenticate, async (req, res) => {
     try {
         const {
-            name,
+            name: submittedName,
             address,
             google_maps_url
         } = req.body;
+        const name = typeof submittedName === 'string' ? submittedName.normalize('NFC').replace(/\s+/gu, ' ').trim() : '';
+        if (!name) return res.status(400).json({ success: false, message: 'اسم الفرع مطلوب' });
         if (!isGoogleMapsUrl(google_maps_url)) {
             return res.status(400).json({ success: false, message: 'أدخل رابط HTTPS صالحاً من خرائط Google.' });
         }
@@ -1744,7 +1745,7 @@ app.post('/api/branches', authenticate, async (req, res) => {
             `,
             [
                 req.user.restaurant_id,
-                name.trim(),
+                name,
                 branchSlug,
                 address || null,
                 google_maps_url || null
@@ -1757,6 +1758,9 @@ app.post('/api/branches', authenticate, async (req, res) => {
         });
 
     } catch (error) {
+        if (error.code === '23505' && ['branches_unique_normalized_name', 'branches_restaurant_id_slug_key'].includes(error.constraint)) {
+            return res.status(409).json({ success: false, message: 'يوجد فرع بهذا الاسم داخل المطعم.' });
+        }
         res.status(500).json({
             success: false,
             message: 'تعذّر تنفيذ الطلب.'
@@ -1767,10 +1771,12 @@ app.post('/api/branches', authenticate, async (req, res) => {
 app.put('/api/branches/:id', authenticate, requireActiveSubscription, async (req, res) => {
     try {
         const {
-            name,
+            name: submittedName,
             address,
             google_maps_url
         } = req.body;
+        const name = typeof submittedName === 'string' ? submittedName.normalize('NFC').replace(/\s+/gu, ' ').trim() : '';
+        if (!name) return res.status(400).json({ success: false, message: 'اسم الفرع مطلوب' });
         if (!isGoogleMapsUrl(google_maps_url)) {
             return res.status(400).json({ success: false, message: 'أدخل رابط HTTPS صالحاً من خرائط Google.' });
         }
@@ -1796,7 +1802,7 @@ app.put('/api/branches/:id', authenticate, requireActiveSubscription, async (req
       RETURNING *
       `,
             [
-                name.trim(),
+                name,
                 address || null,
                 google_maps_url || null,
                 req.params.id,
@@ -1817,6 +1823,9 @@ app.put('/api/branches/:id', authenticate, requireActiveSubscription, async (req
         });
 
     } catch (error) {
+        if (error.code === '23505' && ['branches_unique_normalized_name', 'branches_restaurant_id_slug_key'].includes(error.constraint)) {
+            return res.status(409).json({ success: false, message: 'يوجد فرع بهذا الاسم داخل المطعم.' });
+        }
         console.error('Update branch error:', error);
 
         res.status(500).json({

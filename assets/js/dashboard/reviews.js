@@ -144,8 +144,8 @@
 
             const customerName =
                 escapeHtml(
-                    review.customer_name ||
-                    'مستخدم'
+                    review.customer_name?.trim() ||
+                    'عميل بدون اسم'
                 );
 
             const branchName =

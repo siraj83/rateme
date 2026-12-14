@@ -13,6 +13,9 @@ test('normalizes supported Libyan phone formats', () => {
 
 test('requires strong new passwords within the bcrypt byte limit', () => {
     assert.equal(validNewPassword('Synthetic-QA-431!'), true);
+    assert.equal(validNewPassword('abcdefg1'), true);
+    assert.equal(validNewPassword('أبتثجحخ١'), true);
+    assert.equal(validNewPassword('abcdef1'), false);
     for (const password of ['x', 'abcdefghijkl', '123456789012', 'a1'.repeat(37), null]) {
         assert.equal(validNewPassword(password), false);
     }

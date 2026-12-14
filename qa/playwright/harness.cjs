@@ -274,7 +274,11 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                 await check('registration rejects ' + name, async () => {
                     const { context, page } = await open();
                     try {
-                        const status = await registerInBrowser(context, page, phone, password);
+                        const status = name === 'weak password'
+                            ? (await api('/api/register', { method: 'POST', body: {
+                                restaurant_name: 'Synthetic invalid QA', phone, password
+                            } })).status
+                            : await registerInBrowser(context, page, phone, password);
                         console.log('QA synthetic registration validation', name, status);
                         assert.ok([400, 422].includes(status), 'Expected validation to reject synthetic input');
                     } finally { await context.close(); }
@@ -352,14 +356,21 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                     assert.equal((await save(original)).status, 200);
                 }
             });
-            await check('observe duplicate branch name behavior on isolated fixtures', async () => {
-                const body = { name: 'Synthetic same-name branch' };
-                const create = () => api('/api/branches', { method: 'POST', token: tenant.token, body });
-                const first = await create();
-                const second = await create();
-                console.log('QA duplicate branch name HTTP', first.status, second.status);
-                assert.equal(first.status, 200);
-                assert.ok([200, 400, 403, 409].includes(second.status));
+            await check('branch names remain unique for concurrent whitespace and case variants', async () => {
+                const create = (name, token = tenant.token) => api('/api/branches', {
+                    method: 'POST', token, body: { name }
+                });
+                const results = await Promise.all([create('Synthetic same-name branch'), create(' synthetic   SAME-NAME branch ')]);
+                assert.deepEqual(results.map(result => result.status).sort(), [200, 409]);
+                const branch = results.find(result => result.status === 200).json.branch;
+                const rename = name => api('/api/branches/' + branch.id, {
+                    method: 'PUT', token: tenant.token, body: { name }
+                });
+                assert.equal((await rename(branch.name)).json.branch.slug, branch.slug);
+                const second = await create('Other synthetic branch');
+                assert.equal(second.status, 200);
+                assert.equal((await rename(second.json.branch.name)).status, 409);
+                assert.equal((await create(branch.name, other.token)).status, 200);
             });
             for (const [label, size] of Object.entries(cfg.viewports)) {
                 await check('authenticated dashboard layout ' + label, async () => {
@@ -407,8 +418,8 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                 try {
                     await page.goto(links.branch || links.restaurant || fallback);
                     await page.locator('[data-action=openReviewModal]').first().click();
-                    assert.equal(await page.locator('#reviewerName').evaluate(x => x.validity.valueMissing), true);
-                    await page.locator('#reviewerName').fill('Synthetic Browser QA');
+                    assert.equal(await page.getByLabel('اسمك (اختياري)').evaluate(x => x.validity.valueMissing), false);
+                    await page.getByLabel('اسمك (اختياري)').fill('   ');
                     if (await page.locator('#branchSelect').isVisible()) await page.locator('#branchSelect').selectOption({ index: 1 });
                     const [sent] = await Promise.all([
                         page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith('/reviews')),
@@ -418,13 +429,16 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                     await page.locator('#thankYouModal').waitFor({ state: 'visible' });
                     await page.reload();
                     await page.locator('[data-action=openReviewModal]').first().click();
-                    await page.locator('#reviewerName').fill('Synthetic Browser QA');
+                    await page.getByLabel('اسمك (اختياري)').fill('');
                     if (await page.locator('#branchSelect').isVisible()) await page.locator('#branchSelect').selectOption({ index: 1 });
                     const [duplicate] = await Promise.all([
                         page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith('/reviews')),
                         page.locator('#reviewForm button[type=submit]').click()
                     ]);
                     assert.equal(duplicate.status(), 409);
+                    const anonymous = await api('/api/products/' + product.id + '/reviews', { token: tenant.token });
+                    assert.equal(anonymous.status, 200);
+                    assert.equal(anonymous.json.reviews[0].customer_name, null);
                     const rated = await api('/api/products/' + product.id + '/rating-summary');
                     assert.equal(Number(rated.json.summary.total_reviews), 1);
                     for (const field of ['avg_taste', 'avg_presentation', 'avg_price', 'avg_rating']) {

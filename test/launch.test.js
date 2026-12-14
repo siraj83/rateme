@@ -233,6 +233,7 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
     }
     const freezeMigration = await readFile(require.resolve('../migrations/005_write_freeze.sql'), 'utf8');
     await db.query(freezeMigration);
+    await db.query(await readFile(require.resolve('../migrations/006_release_validation.sql'), 'utf8'));
     await db.query(`GRANT USAGE ON SCHEMA rateme_access TO rateme_evidence_test;
         GRANT EXECUTE ON FUNCTION rateme_access.approve_write_reconciliation(jsonb, jsonb, text, text)
         TO rateme_evidence_test`);
@@ -413,6 +414,14 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
     const other = await register('0910000002');
     const otherTrial = (await summary(other.token)).json.subscription;
     assert.equal((Date.parse(otherTrial.ends_at) - Date.parse(otherTrial.starts_at)) / 86400000, 21);
+
+    await t.test('phone registration rejects concurrent equivalent numbers and accepts an eight-character password', async () => {
+        const submit = phone => api('/api/register', { method: 'POST',
+            body: { restaurant_name: 'Phone fixture', phone, password: 'أبتثجحخ١' } });
+        const attempts = await Promise.all([submit('0960000498'), submit('+218 96 000 0498')]);
+        assert.deepEqual(attempts.map(result => result.status).sort(), [200, 409]);
+        assert.equal((await submit('٠٠٢١٨٩٦٠٠٠٠٤٩٨')).status, 409);
+    });
 
     const { rows: [subscription] } = await db.query('SELECT id FROM subscriptions WHERE restaurant_id = $1', [tenant.restaurant]);
     const { rows: [otherBranch] } = await db.query('SELECT id FROM branches WHERE restaurant_id = $1', [other.restaurant]);

@@ -86,6 +86,11 @@ document
                 return;
             }
 
+            if (!RateMeRegistrationPolicy.validNewPassword(password)) {
+                showToast(document.getElementById('passwordRequirements').textContent, 'warning');
+                return;
+            }
+
             const btn =
                 document.getElementById(
                     'registerBtn'

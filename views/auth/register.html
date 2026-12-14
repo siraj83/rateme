@@ -52,12 +52,13 @@
 
         <div class="form-group">
             <label>كلمة المرور</label>
-            <input type="password" id="password" required>
+            <input type="password" id="password" autocomplete="new-password" aria-describedby="passwordRequirements" required>
+            <small id="passwordRequirements">8 محارف على الأقل، حروف مع أرقام أو رموز، وبحد أقصى 72 بايت. يُفضّل اختيار كلمة مرور أطول.</small>
         </div>
 
         <div class="form-group">
             <label>تأكيد كلمة المرور</label>
-            <input type="password" id="confirmPassword" required>
+            <input type="password" id="confirmPassword" autocomplete="new-password" required>
         </div>
 
         <button type="submit" class="btn" id="registerBtn" style="width:100%;">
@@ -78,7 +79,8 @@
     <script src="/assets/js/common/session.js"></script>
     <script src="/assets/locales/ar.js"></script>
     <script src="/assets/js/common/ui.js"></script>
-    <script src="/assets/js/register.js?v=3"></script>
+    <script src="/assets/js/common/registrationPolicy.js"></script>
+    <script src="/assets/js/register.js?v=4"></script>
 </body>
 
 </html>

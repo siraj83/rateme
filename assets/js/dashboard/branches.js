@@ -558,7 +558,7 @@
 
             const payload = {
                 name:
-                    nameInput?.value.trim() ||
+                    nameInput?.value.normalize('NFC').replace(/\s+/gu, ' ').trim() ||
                     '',
 
                 address:
@@ -579,6 +579,13 @@
                 return;
             }
 
+
+            const nameKey = value => value.normalize('NFC').replace(/\s+/gu, ' ').trim().toLowerCase();
+            if ([...loadedBranches, ...archivedBranches].some(branch =>
+                branch.id !== branchIdBeingEdited && nameKey(branch.name) === nameKey(payload.name))) {
+                showToast('يوجد فرع بهذا الاسم داخل المطعم.', 'warning');
+                return;
+            }
 
             if (!payload.name) {
 
