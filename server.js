@@ -699,8 +699,8 @@ app.put('/api/products/:id', authenticate, requireActiveSubscription, async (req
             image_url
         } = req.body;
 
-        const validPrice = parseProductPrice(price);
-        if (validPrice === null) {
+        const validPrice = price === undefined ? null : parseProductPrice(price);
+        if (price !== undefined && validPrice === null) {
             return res.status(400).json({ success: false, message: 'أدخل سعراً صالحاً غير سالب.' });
         }
 
@@ -726,7 +726,7 @@ app.put('/api/products/:id', authenticate, requireActiveSubscription, async (req
             UPDATE products
             SET
                 name = $1,
-                price = $2,
+                price = COALESCE($2, price),
                 image_url = $3,
                 is_visible = $4
             WHERE id = $5
