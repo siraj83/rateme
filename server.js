@@ -7,6 +7,7 @@ const cors = require('cors');
 const sessions = require('./services/sessionService');
 const db = require('./db');
 const bcrypt = require('bcryptjs');
+const { normalizePhone, validNewPassword, parseProductPrice } = require('./services/inputValidation');
 const WebSocket = require('ws');
 const multer = require('multer');
 const { createClient } = require('@supabase/supabase-js');
@@ -468,36 +469,23 @@ app.put('/api/admin/subscriptions/:id', writeFreeze.requireOpen, authenticateAdm
     }
 });
 
+const missingRestaurantPasswordHash = bcrypt.hashSync(require('node:crypto').randomUUID(), 10);
+
 app.post('/api/login', restaurantLoginLimiter, sessions.protect('guest'), async (req, res) => {
     try {
         const { phone, password } = req.body;
 
-        const result = await db.withContext({ scope: 'restaurant_login', phone },
+        const lookup = candidate => db.withContext({ scope: 'restaurant_login', phone: candidate },
             () => db.query('SELECT * FROM rateme_access.restaurant_credentials()'));
-
-        if (result.rows.length === 0) {
-            return res.status(401).json({
-                success: false,
-                message: 'User not found'
-            });
-        }
-
-        const user = result.rows[0];
-
-        // Bcrypt-only password verification
-        const passwordValid =
-            typeof password === 'string' &&
-            typeof user.password_hash === 'string' &&
-            await bcrypt.compare(
-                password,
-                user.password_hash
-            );
-
-        if (!passwordValid) {
-            return res.status(401).json({
-                success: false,
-                message: 'Invalid password'
-            });
+        const original = typeof phone === 'string' ? phone : '';
+        const normalized = normalizePhone(original);
+        const result = await lookup(original);
+        const user = result.rows[0] || (normalized && normalized !== original
+            ? (await lookup(normalized)).rows[0] : undefined);
+        const submitted = typeof password === 'string' ? password : '';
+        const passwordValid = await bcrypt.compare(submitted, user?.password_hash || missingRestaurantPasswordHash);
+        if (!user || typeof password !== 'string' || !passwordValid) {
+            return res.status(401).json({ success: false, message: 'بيانات الدخول غير صحيحة' });
         }
 
         const subscription = await db.withContext({ scope: 'tenant', tenant: user.restaurant_id },
@@ -604,6 +592,11 @@ app.post('/api/products', authenticate, async (req, res) => {
             });
         }
 
+        const validPrice = parseProductPrice(price === undefined ? 0 : price);
+        if (validPrice === null) {
+            return res.status(400).json({ success: false, message: 'أدخل سعراً صالحاً غير سالب.' });
+        }
+
         const productCheck = await subscriptionService.canAddProduct(
             req.user.restaurant_id
         );
@@ -632,7 +625,7 @@ app.post('/api/products', authenticate, async (req, res) => {
             [
                 req.user.restaurant_id,
                 name,
-                price || 0,
+                validPrice,
                 image_url || null,
                 is_visible !== false
             ]
@@ -702,6 +695,11 @@ app.put('/api/products/:id', authenticate, requireActiveSubscription, async (req
             image_url
         } = req.body;
 
+        const validPrice = parseProductPrice(price);
+        if (validPrice === null) {
+            return res.status(400).json({ success: false, message: 'أدخل سعراً صالحاً غير سالب.' });
+        }
+
         const is_visible =
             req.body.is_visible === true ||
             req.body.is_visible === 'true';
@@ -733,7 +731,7 @@ app.put('/api/products/:id', authenticate, requireActiveSubscription, async (req
             `,
             [
                 name,
-                price,
+                validPrice,
                 image_url,
                 is_visible,
                 req.params.id,
@@ -1471,9 +1469,15 @@ app.post('/api/upload-image', authenticate, requireActiveSubscription, handleIma
 
 // Register
 app.post('/api/register', registerLimiter, writeFreeze.requireOpen, sessions.protect('guest'), (req, _res, next) => {
+    const phone = normalizePhone(req.body?.phone);
+    if (!phone || !validNewPassword(req.body?.password)) {
+        return _res.status(400).json({ success: false,
+            message: 'أدخل رقم هاتف ليبي صالحاً وكلمة مرور من 12 حرفاً على الأقل، تضم حروفاً وأرقاماً أو رموزاً.' });
+    }
+    req.body.phone = phone;
     req.registrationId = randomUUID();
     db.withContext({ scope: 'register', tenant: req.registrationId,
-        phone: typeof req.body?.phone === 'string' ? req.body.phone : '' }, next);
+        phone }, next);
 }, async (req, res) => {
     let client;
     let discard = false;
