@@ -139,7 +139,7 @@ async function publicAudit() {
     });
 }
 
-async function fixtureAudit({ app, api, admin, tenant, other, product, branch, db }) {
+async function fixtureAudit({ app, api, admin, tenant, other, product, branch, db, storageCalls }) {
     assert.equal(process.env.QA_PLAYWRIGHT_FIXTURE, '1');
     assert.equal(new URL(process.env.TEST_DATABASE_URL).hostname, '127.0.0.1');
     const tls = process.env.FINAL_ACCEPTANCE_TLS_DIR;
@@ -216,6 +216,10 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                     if (!await badge.isVisible()) {
                         await page.screenshot({ path: join(out, 'hidden-product-status.png') });
                     }
+                    const own = await api('/api/restaurant/me', { token: tenant.token });
+                    const customer = await api('/api/public/restaurant/' + encodeURIComponent(own.json.restaurant.slug));
+                    assert.equal(customer.status, 200);
+                    assert.ok(!customer.json.products.some(item => item.id === product.id));
                     assert.ok(await badge.isVisible(), 'The hidden item must display a status badge');
                 } finally {
                     await context.close();
@@ -307,6 +311,7 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                     const trial = (await (await endpoint(context, '/api/subscription', 200)).json()).subscription;
                     assert.equal(trial.status, 'trial');
                     assert.ok(Number.isFinite(Date.parse(trial.ends_at)));
+                    await page.locator('[data-section=restaurantSection]').click();
                     const box = page.locator('#subscriptionInfo');
                     await box.getByText('تجريبي', { exact: true }).waitFor();
                     assert.match(await box.innerText(), /ينتهي|متبق|تاريخ الانتهاء|أيام/);
@@ -448,10 +453,13 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                             url.searchParams.set('slug', own.json.restaurant.slug);
                             url.searchParams.set('branch', '99999999');
                         }
+                        const request = params === '' ? null : page.waitForResponse(response =>
+                            new URL(response.url()).pathname.startsWith('/api/public/restaurant/'));
                         await page.goto(url.href);
-                        await page.getByText(/لم يتم العثور|الرابط غير صالح|غير موجود|لا يمكن العثور/).first()
-                            .waitFor({ state: 'visible' });
+                        if (request) assert.equal((await request).status(), 404);
                         assert.equal(await page.locator('[data-action=openReviewModal]').count(), 0);
+                        const explanation = page.getByText(/رابط المطعم غير صحيح|لم يتم العثور على المطعم|الفرع المطلوب غير موجود/).first();
+                        assert.ok(await explanation.isVisible(), 'Expected a visible and specific explanation for the invalid link');
                     } finally { await context.close(); }
                 });
             }
@@ -484,6 +492,56 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                     branch: Number(branches.find(x => x.id === branch.id).avg_rating)
                 }, { product: rounded, restaurant: rounded, branch: rounded });
             });
+            for (const imageType of ['logo', 'product']) {
+                await check('browser upload and replacement of synthetic ' + imageType + ' image', async () => {
+                    const { context, page } = await open();
+                    const sharp = require('sharp');
+                    const logo = imageType === 'logo';
+                    const recordPath = logo ? '/api/restaurant/me' : '/api/products/' + product.id;
+                    const options = { token: tenant.token };
+                    const current = await api(logo ? recordPath : '/api/products', options);
+                    const original = logo ? current.json.restaurant : current.json.products.find(x => x.id === product.id);
+                    const field = logo ? 'logo_url' : 'image_url';
+                    const file = logo ? '#restaurantLogoFile' : '#prodImageFile';
+                    const save = logo ? '#saveRestaurantBtn' : '#productForm button[type=submit]';
+                    const saved = [];
+                    try {
+                        await signIn(page, 'restaurant');
+                        await page.locator(logo ? '[data-section=restaurantSection]' : '[data-section=productsSection]').click();
+                        for (const color of ['navy', 'orange']) {
+                            if (!logo) await page.locator('#productsTableBody [data-action=openEditModal]').first().click();
+                            const png = await sharp({ create: { width: 1500, height: 100, channels: 3, background: color } }).png().toBuffer();
+                            const priorCalls = storageCalls.length;
+                            await page.locator(file).setInputFiles({ name: 'synthetic.png', mimeType: 'image/png', buffer: png });
+                            const [response] = await Promise.all([
+                                page.waitForResponse(r => r.request().method() === 'PUT' && new URL(r.url()).pathname === recordPath),
+                                page.locator(save).click()
+                            ]);
+                            assert.equal(response.status(), 200);
+                            const write = storageCalls.slice(priorCalls).find(call => call.method === 'POST');
+                            assert.ok(write);
+                            const contents = write.body instanceof FormData
+                                ? Buffer.from(await [...write.body.values()].find(value => value instanceof Blob).arrayBuffer())
+                                : Buffer.from(write.body);
+                            const metadata = await sharp(contents).metadata();
+                            assert.equal(metadata.format, 'webp');
+                            assert.equal(metadata.width, 1200);
+                            const state = await api(logo ? recordPath : '/api/products', options);
+                            const record = logo ? state.json.restaurant : state.json.products.find(x => x.id === product.id);
+                            assert.match(record[field], /\.webp$/);
+                            saved.push(record[field]);
+                        }
+                        assert.notEqual(saved[0], saved[1]);
+                        const firstObject = new URL(saved[0]).pathname.split('/fixture-images/')[1];
+                        assert.ok(storageCalls.some(call => call.method === 'DELETE' &&
+                            JSON.parse(call.body).prefixes.includes(firstObject)));
+                    } finally {
+                        await context.close();
+                        const restored = await api(recordPath, { ...options, method: 'PUT', body: original });
+                        assert.equal(restored.status, 200);
+                    }
+                });
+            }
             await check('reject negative product price on creation and update', async () => {
                 const path = '/api/products/' + product.id;
                 const body = { name: 'Synthetic negative price QA', price: -5, is_visible: true };
