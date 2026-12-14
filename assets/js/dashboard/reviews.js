@@ -162,7 +162,9 @@
                 review.created_at
                     ? new Date(
                         review.created_at
-                    ).toLocaleString()
+                    ).toLocaleString('ar-LY', {
+                        dateStyle: 'medium', timeStyle: 'short', timeZone: 'Africa/Tripoli'
+                    })
                     : '';
 
             renderMarkup(card, safeMarkup`

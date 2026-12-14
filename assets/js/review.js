@@ -19,7 +19,23 @@ function showReviewLinkError(text) {
   notice.hidden = false;
 }
 
+async function loadReviewBranding() {
+  const logo = document.querySelector('.footer-logo');
+  try {
+    const response = await fetch('/api/platform-branding');
+    if (!response.ok) return;
+    const { branding } = await response.json();
+    const url = safeWebUrl(branding?.logo_url);
+    if (!logo || !url) return;
+    logo.addEventListener('error', () => { logo.src = '/assets/favicon/favicon.ico'; }, { once: true });
+    logo.src = url;
+  } catch {
+    // The bundled brand icon stays visible if branding is unavailable.
+  }
+}
+
 window.addEventListener('DOMContentLoaded', async () => {
+  void loadReviewBranding();
   if (!restaurantSlug) {
     showReviewLinkError('رابط التقييم غير صالح. تحقق من رمز QR.');
     return;

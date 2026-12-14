@@ -205,6 +205,22 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                     await endpoint(context, '/api/admin/dashboard', 401);
                 } finally { await context.close(); }
             });
+            await check('saving restaurant name updates the heading without reloading', async () => {
+                const { context, page } = await open();
+                try {
+                    await signIn(page, 'restaurant');
+                    await page.locator('[data-section=restaurantSection]').click();
+                    const name = page.locator('#restaurantName');
+                    await page.waitForFunction(() => Boolean(document.querySelector('#restaurantName')?.value));
+                    await name.fill('Synthetic renamed restaurant');
+                    const [response] = await Promise.all([
+                        page.waitForResponse(r => r.request().method() === 'PUT' && r.url().endsWith('/api/restaurant/me')),
+                        page.locator('#saveRestaurantBtn').click()
+                    ]);
+                    assert.equal(response.status(), 200);
+                    await page.getByRole('heading', { name: /Synthetic renamed restaurant/ }).waitFor();
+                } finally { await context.close(); }
+            });
             await check('hidden product status remains visible to its owner', async () => {
                 const { context, page } = await open();
                 await db.query('UPDATE products SET is_visible=false WHERE id=$1', [product.id]);
@@ -431,7 +447,7 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                     await page.goto(links.restaurant);
                     await page.locator('[data-action=openReviewModal]').first().click();
                     const comment = page.locator('#reviewComment');
-                    assert.ok(await comment.isVisible());
+                    await comment.waitFor({ state: 'visible' });
                     assert.doesNotMatch(await comment.getAttribute('placeholder'), /رأيك وجد المنتج/);
                 } finally { await context.close(); }
             });

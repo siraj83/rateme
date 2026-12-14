@@ -1,7 +1,7 @@
 name: Independent Playwright QA
 on:
   push:
-    branches: [qa/playwright-e2e]
+    branches: [qa/playwright-e2e, release/v1.0.1]
   workflow_dispatch:
 permissions:
   contents: read
