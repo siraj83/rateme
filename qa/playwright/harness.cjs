@@ -119,7 +119,7 @@ async function publicAudit() {
     });
 }
 
-async function fixtureAudit({ app, api, admin, tenant, product, branch, db }) {
+async function fixtureAudit({ app, api, admin, tenant, other, product, branch, db }) {
     assert.equal(process.env.QA_PLAYWRIGHT_FIXTURE, '1');
     assert.equal(new URL(process.env.TEST_DATABASE_URL).hostname, '127.0.0.1');
     const tls = process.env.FINAL_ACCEPTANCE_TLS_DIR;
@@ -232,17 +232,50 @@ async function fixtureAudit({ app, api, admin, tenant, product, branch, db }) {
                 } finally { await context.close(); }
             });
             for (const [name, phone, password] of [
-                ['invalid phone', 'fixture-invalid-phone', 'Synthetic-QA-431!'],
+                ['invalid phone', 'bad-phone', 'Synthetic-QA-431!'],
                 ['weak password', '0910000114', 'x']
             ]) {
                 await check('registration rejects ' + name, async () => {
                     const { context, page } = await open();
                     try {
                         const status = await registerInBrowser(context, page, phone, password);
+                        console.log('QA synthetic registration validation', name, status);
                         assert.ok([400, 422].includes(status), 'Expected validation to reject synthetic input');
                     } finally { await context.close(); }
                 });
             }
+            await check('owner product price edit and cross-tenant read/write isolation', async () => {
+                const { context, page } = await open();
+                try {
+                    await signIn(page, 'restaurant');
+                    await page.locator('[data-section=productsSection]').click();
+                    await page.locator('#productsTableBody [data-action=openEditModal]').first().click();
+                    await page.locator('#prodPrice').fill('12.35');
+                    const [response] = await Promise.all([
+                        page.waitForResponse(r => r.request().method() === 'PUT' && r.url().endsWith('/api/products/' + product.id)),
+                        page.locator('#productForm button[type=submit]').click()
+                    ]);
+                    assert.equal(response.status(), 200);
+                    const own = await endpoint(context, '/api/products', 200);
+                    assert.equal(Number((await own.json()).products.find(x => x.id === product.id).price), 12.35);
+                    const foreignProducts = await api('/api/products', { token: other.token });
+                    assert.ok(!foreignProducts.json.products.some(x => x.id === product.id));
+                    const update = await api('/api/products/' + product.id, {
+                        method: 'PUT', token: other.token,
+                        body: { name: 'Synthetic blocked cross-tenant update', price: 5, is_visible: true }
+                    });
+                    assert.equal(update.status, 404);
+                } finally { await context.close(); }
+            });
+            await check('observe duplicate branch name behavior on isolated fixtures', async () => {
+                const body = { name: 'Synthetic same-name branch' };
+                const create = () => api('/api/branches', { method: 'POST', token: tenant.token, body });
+                const first = await create();
+                const second = await create();
+                console.log('QA duplicate branch name HTTP', first.status, second.status);
+                assert.equal(first.status, 200);
+                assert.ok([200, 400, 403, 409].includes(second.status));
+            });
             const links = {};
             const qrCases = [
                 ['restaurant', '[data-section=qrSection]', '#restaurantQrContainer', '#downloadQrBtn'],
