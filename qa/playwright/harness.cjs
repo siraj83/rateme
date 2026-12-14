@@ -606,6 +606,86 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                 }, { createRejected: true, updateRejected: true, persisted: 0 });
             });
 
+            await check('administrator confirms all plans, retries payment, renews, downloads and refunds', async () => {
+                const { context, page } = await open();
+                const products = [
+                    ['basic', 'أساسية', 19.25],
+                    ['professional', 'احترافية', 37.25],
+                    ['restaurants', 'سلاسل المطاعم', 73.25]
+                ];
+                const targets = [];
+                for (const [plan, label, price] of products) {
+                    if (plan === 'basic') await db.query('UPDATE plans SET display_name=$1,price=$2 WHERE name=$3', [label, price, plan]);
+                    else await db.query('INSERT INTO plans(name,display_name,price) VALUES($1,$2,$3)', [plan, label, price]);
+                    const name = 'Synthetic billing ' + plan;
+                    const { rows: [target] } = await db.query(`
+                        WITH restaurant AS (INSERT INTO restaurants(name,slug) VALUES($1,$2) RETURNING id)
+                        INSERT INTO subscriptions(restaurant_id,plan_id,status,payment_status)
+                        SELECT restaurant.id,p.id,'pending','pending' FROM restaurant CROSS JOIN plans p WHERE p.name=$2
+                        RETURNING id, plan_id
+                    `, [name, plan]);
+                    targets.push({ ...target, name, price });
+                }
+                try {
+                    await signIn(page, 'admin');
+                    await page.locator('[data-section=restaurantsSection]').click();
+                    const modal = page.locator('#subscriptionModal');
+                    const row = target => page.getByRole('row').filter({ hasText: target.name });
+                    async function submit(target, action, reference, status = 200, refund = false) {
+                        await row(target).getByRole('button', { name: 'إدارة' }).click();
+                        await modal.getByRole('button', { name: 'الاشتراك', exact: true }).click();
+                        await modal.locator('#subscriptionPlan').selectOption(target.plan_id);
+                        await modal.getByLabel('عملية الدفع').selectOption(action);
+                        await modal.locator('#paymentReference').fill(reference);
+                        if (refund) {
+                            await modal.locator('#subscriptionStatus').selectOption('suspended');
+                            await modal.locator('#paymentStatus').selectOption('refunded');
+                        }
+                        const reload = status === 200 ? page.waitForResponse(r =>
+                            r.request().method() === 'GET' && r.url().endsWith('/api/admin/restaurants')) : null;
+                        const [response] = await Promise.all([
+                            page.waitForResponse(r => r.request().method() === 'PUT' && r.url().endsWith('/api/admin/subscriptions/' + target.id)),
+                            modal.getByRole('button', { name: 'حفظ التغييرات' }).click()
+                        ]);
+                        assert.equal(response.status(), status);
+                        if (reload) await reload;
+                        else await modal.locator('#closeSubscriptionModal').click();
+                        await modal.waitFor({ state: 'hidden' });
+                        return (await response.json()).subscription;
+                    }
+                    for (const [i, target] of targets.entries()) {
+                        const confirmed = await submit(target, 'confirm', 'synthetic-browser-payment-' + i);
+                        assert.equal(confirmed.status, 'active');
+                        assert.equal(confirmed.payment_status, 'paid');
+                    }
+                    const basic = targets[0];
+                    const renewalTarget = targets[1];
+                    const other = targets[2];
+                    await submit(other, 'renew', 'synthetic-browser-payment-0', 409);
+                    const repeated = await submit(basic, 'confirm', 'synthetic-browser-payment-0');
+                    assert.equal(repeated.payment_status, 'paid');
+                    const renewed = await submit(renewalTarget, 'renew', 'synthetic-browser-renewal');
+                    const replayed = await submit(renewalTarget, 'renew', 'synthetic-browser-renewal');
+                    assert.equal(replayed.ends_at, renewed.ends_at);
+                    const [download, pdf] = await Promise.all([
+                        page.waitForEvent('download', { timeout: 30000 }),
+                        page.waitForResponse(r => r.url().endsWith('/api/admin/subscriptions/' + renewalTarget.id + '/invoice'), { timeout: 30000 }),
+                        row(renewalTarget).getByRole('button', { name: 'فاتورة' }).click()
+                    ]);
+                    assert.equal(pdf.status(), 200);
+                    assert.match(download.suggestedFilename(), /\.pdf$/i);
+                    const bytes = await pdf.body();
+                    assert.equal(bytes.subarray(0, 5).toString(), '%PDF-');
+                    const contents = execFileSync('pdftotext', ['-', '-'], { input: bytes, encoding: 'utf8' });
+                    assert.match(contents, /[\u0600-\u06ff]/u);
+                    assert.ok(contents.includes(renewalTarget.price.toFixed(2)));
+                    const refunded = await submit(renewalTarget, '', 'synthetic-browser-renewal', 200, true);
+                    assert.deepEqual([refunded.status, refunded.payment_status], ['suspended', 'refunded']);
+                    const operations = await db.query("SELECT count(*)::int AS total FROM subscription_payment_operations WHERE payment_reference LIKE 'synthetic-browser-%'");
+                    assert.equal(operations.rows[0].total, 4);
+                    assert.equal((await api('/api/admin/subscriptions/' + basic.id + '/invoice', { token: tenant.token })).status, 401);
+                } finally { await context.close(); }
+            });
             await check('restaurant logo uploads, persists, replaces and removes through the browser', async () => {
                 const { context, page } = await open();
                 const sharp = require('sharp');

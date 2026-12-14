@@ -47,7 +47,7 @@ jobs:
           QA_PLAYWRIGHT_FIXTURE: '1'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq zbar-tools
+          sudo apt-get install -y -qq zbar-tools poppler-utils
           export FINAL_ACCEPTANCE_TLS_DIR="$RUNNER_TEMP/qa-tls"
           mkdir -m 700 "$FINAL_ACCEPTANCE_TLS_DIR"
           openssl req -x509 -newkey rsa:2048 -noenc -days 1 -subj '/CN=127.0.0.1' \
