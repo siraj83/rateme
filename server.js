@@ -576,6 +576,9 @@ async function requireActiveSubscription(req, res, next) {
     }
 }
 
+// Keep legacy ratings for rows whose original dimensions are unavailable.
+const overallReviewRating = 'COALESCE((r.taste_rating::numeric + r.presentation_rating + r.price_rating) / 3, r.rating::numeric)';
+
 app.post('/api/products', authenticate, async (req, res) => {
     try {
         const {
@@ -659,7 +662,7 @@ app.get('/api/products', authenticate, async (req, res) => {
                 p.image_url,
                 p.created_at,
                 p.is_visible,
-                ROUND(AVG(r.rating), 2) AS avg_rating,
+                ROUND(AVG(${overallReviewRating}), 2) AS avg_rating,
                 ROUND(AVG(r.taste_rating), 2) AS avg_taste,
                 ROUND(AVG(r.presentation_rating), 2) AS avg_presentation,
                 ROUND(AVG(r.price_rating), 2) AS avg_price,
@@ -669,7 +672,7 @@ app.get('/api/products', authenticate, async (req, res) => {
                 ON r.product_id = p.id
             WHERE p.restaurant_id = $1
             GROUP BY p.id
-            ORDER BY avg_rating DESC NULLS LAST, total_reviews DESC
+            ORDER BY AVG(${overallReviewRating}) DESC NULLS LAST, total_reviews DESC, p.id
             `,
             [req.user.restaurant_id]
         );
@@ -966,12 +969,12 @@ app.get('/api/products/:id/rating-summary',
         const result = await db.query(
             `
             SELECT
-                ROUND(AVG(rating), 2) AS avg_rating,
+                ROUND(AVG(${overallReviewRating}), 2) AS avg_rating,
                 ROUND(AVG(taste_rating), 2) AS avg_taste,
                 ROUND(AVG(presentation_rating), 2) AS avg_presentation,
                 ROUND(AVG(price_rating), 2) AS avg_price,
                 COUNT(*) AS total_reviews
-            FROM reviews
+            FROM reviews r
             WHERE product_id = $1
             `,
             [req.params.id]
@@ -1060,7 +1063,7 @@ app.get('/api/public/restaurant/:slug',
             `
             SELECT
                 p.*,
-                ROUND(AVG(r.rating), 2) AS avg_rating,
+                ROUND(AVG(${overallReviewRating}), 2) AS avg_rating,
                 COUNT(r.id) AS total_reviews
             FROM products p
             LEFT JOIN reviews r
@@ -1162,12 +1165,12 @@ app.get(
 
             if (sort === 'highest') {
                 orderBy = `
-                    r.rating DESC,
+                    ${overallReviewRating} DESC,
                     r.created_at DESC
                 `;
             } else if (sort === 'lowest') {
                 orderBy = `
-                    r.rating ASC,
+                    ${overallReviewRating} ASC,
                     r.created_at DESC
                 `;
             }
@@ -1180,7 +1183,7 @@ app.get(
                     r.taste_rating,
                     r.presentation_rating,
                     r.price_rating,
-                    r.rating,
+                    ROUND(${overallReviewRating}, 2) AS rating,
                     r.comment,
                     r.visit_date,
                     r.created_at,
@@ -1227,7 +1230,7 @@ app.get('/api/dashboard/stats', authenticate, async (req, res) => {
             SELECT
                 COUNT(DISTINCT p.id) AS total_products,
                 COUNT(r.id) AS total_reviews,
-                ROUND(AVG(r.rating), 2) AS avg_rating,
+                ROUND(AVG(${overallReviewRating}), 2) AS avg_rating,
                 ROUND(AVG(r.taste_rating), 2) AS avg_taste,
                 ROUND(AVG(r.presentation_rating), 2) AS avg_presentation,
                 ROUND(AVG(r.price_rating), 2) AS avg_price
@@ -1243,13 +1246,13 @@ app.get('/api/dashboard/stats', authenticate, async (req, res) => {
             `
             SELECT
                 p.name,
-                ROUND(AVG(r.rating),2) AS avg_rating
+                ROUND(AVG(${overallReviewRating}),2) AS avg_rating
             FROM products p
             JOIN reviews r
                 ON r.product_id = p.id
             WHERE p.restaurant_id = $1
             GROUP BY p.id,p.name
-            ORDER BY AVG(r.rating) DESC
+            ORDER BY AVG(${overallReviewRating}) DESC NULLS LAST, p.id
             LIMIT 1
             `,
             [restaurantId]
@@ -1277,7 +1280,7 @@ app.get('/api/dashboard/branch-stats', authenticate, async (req, res) => {
                 b.id,
                 b.name,
                 COUNT(r.id) AS total_reviews,
-                ROUND(AVG(r.rating), 2) AS avg_rating,
+                ROUND(AVG(${overallReviewRating}), 2) AS avg_rating,
                 ROUND(AVG(r.taste_rating), 2) AS avg_taste,
                 ROUND(AVG(r.presentation_rating), 2) AS avg_presentation,
                 ROUND(AVG(r.price_rating), 2) AS avg_price
@@ -1287,7 +1290,7 @@ app.get('/api/dashboard/branch-stats', authenticate, async (req, res) => {
             WHERE b.restaurant_id = $1
             AND b.is_active = TRUE
             GROUP BY b.id, b.name
-            ORDER BY avg_rating DESC NULLS LAST, total_reviews DESC
+            ORDER BY AVG(${overallReviewRating}) DESC NULLS LAST, total_reviews DESC, p.id
             `,
             [req.user.restaurant_id]
         );
