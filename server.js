@@ -1295,7 +1295,7 @@ app.get('/api/dashboard/branch-stats', authenticate, async (req, res) => {
             WHERE b.restaurant_id = $1
             AND b.is_active = TRUE
             GROUP BY b.id, b.name
-            ORDER BY AVG(${overallReviewRating}) DESC NULLS LAST, total_reviews DESC, p.id
+            ORDER BY AVG(${overallReviewRating}) DESC NULLS LAST, total_reviews DESC, b.id
             `,
             [req.user.restaurant_id]
         );

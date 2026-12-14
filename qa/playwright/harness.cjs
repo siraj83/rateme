@@ -307,13 +307,19 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                 const attempt = phone => api('/api/login', {
                     method: 'POST', body: { phone, password: 'synthetic-wrong-password' }
                 });
-                const existing = await attempt('0910000001');
-                const unknown = await attempt('0910000999');
-                assert.equal(existing.status, 401);
-                assert.equal(unknown.status, 401);
-                const identical = existing.json.message === unknown.json.message;
-                console.log('QA isolated login failure messages identical', identical);
-                assert.ok(identical, 'Login failures should not reveal whether the account exists');
+                const samples = { existing: [], unknown: [] };
+                for (let pair = 0; pair < 4; pair += 1) {
+                    const kinds = pair % 2 ? ['unknown', 'existing'] : ['existing', 'unknown'];
+                    const responses = {};
+                    for (const kind of kinds) {
+                        const start = performance.now();
+                        responses[kind] = await attempt(kind === 'existing' ? '0910000001' : '0910000999');
+                        samples[kind].push(Math.round(performance.now() - start));
+                        assert.equal(responses[kind].status, 401);
+                    }
+                    assert.deepEqual(responses.existing.json, responses.unknown.json);
+                }
+                console.log('QA isolated login timings ms', JSON.stringify(samples));
             });
             await check('trial expiry returned by API is visible to the owner', async () => {
                 const { context, page } = await open();
@@ -500,6 +506,41 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                     restaurant: Number(restaurant.stats.avg_rating),
                     branch: Number(branches.find(x => x.id === branch.id).avg_rating)
                 }, { product: rounded, restaurant: rounded, branch: rounded });
+            });
+            await check('weighted branches, empty products, best product and date filters', async () => {
+                const { randomUUID } = require('node:crypto');
+                const { rows: [point] } = await db.query(
+                    "INSERT INTO branches (restaurant_id,name,slug) VALUES ($1,'Synthetic weighted branch','weighted-qa') RETURNING id",
+                    [tenant.restaurant]);
+                const { rows: [best, empty] } = await db.query(
+                    "INSERT INTO products (restaurant_id,name) VALUES ($1,'Synthetic best product'),($1,'Synthetic empty product') RETURNING id",
+                    [tenant.restaurant]);
+                await db.query(`
+                    INSERT INTO reviews(product_id,branch_id,device_token,idempotency_key,rating,
+                        taste_rating,presentation_rating,price_rating,customer_name,created_at)
+                    VALUES ($1,$2,$3,$4,5,5,5,5,'Synthetic old review',now()-interval '40 days')
+                `, [best.id, point.id, randomUUID(), randomUUID()]);
+                const { context, page } = await open();
+                try {
+                    await signIn(page, 'restaurant');
+                    const get = async path => (await endpoint(context, path, 200)).json();
+                    const dashboard = await get('/api/dashboard/stats');
+                    const branches = await get('/api/dashboard/branch-stats');
+                    const unrated = await get('/api/products/' + empty.id + '/rating-summary');
+                    const oldReviews = '/api/products/' + best.id + '/reviews';
+                    const all = await get(oldReviews);
+                    const filtered = await get(oldReviews + '?period=month');
+                    assert.deepEqual({
+                        restaurant: Number(dashboard.stats.avg_rating),
+                        best: dashboard.bestProduct.name,
+                        originalBranch: Number(branches.branches.find(item => item.id === branch.id).avg_rating),
+                        otherBranch: Number(branches.branches.find(item => item.id === point.id).avg_rating),
+                        unrated: unrated.summary.avg_rating,
+                        all: all.reviews.length,
+                        filtered: filtered.reviews.length
+                    }, { restaurant: 3.89, best: 'Synthetic best product', originalBranch: 3.33,
+                        otherBranch: 5, unrated: null, all: 1, filtered: 0 });
+                } finally { await context.close(); }
             });
             await check('reject negative product price on creation and update', async () => {
                 const path = '/api/products/' + product.id;
