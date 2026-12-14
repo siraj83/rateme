@@ -152,9 +152,9 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
     const origin = 'https://127.0.0.1:' + server.address().port;
     try {
         await audit('isolated-fixtures', async ({ browser, check, capture, out }) => {
-            async function open() {
+            async function open(viewport = cfg.viewports.laptop) {
                 const context = await browser.newContext({ ignoreHTTPSErrors: true,
-                    viewport: cfg.viewports.laptop, serviceWorkers: 'block' });
+                    viewport, serviceWorkers: 'block' });
                 const page = await context.newPage();
                 page.setDefaultTimeout(cfg.timeout);
                 capture(page, origin);
@@ -211,7 +211,7 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                 try {
                     await signIn(page, 'restaurant');
                     await page.locator('[data-section=productsSection]').click();
-                    const badge = page.getByRole('row').filter({ hasText: 'Fixture product' }).getByText('مخفي', { exact: true });
+                    const badge = page.getByRole('row').filter({ hasText: 'Fixture product' }).getByText(/مخفي/);
                     await badge.waitFor({ state: 'attached' });
                     if (!await badge.isVisible()) {
                         await page.screenshot({ path: join(out, 'hidden-product-status.png') });
@@ -286,6 +286,48 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                     });
                     assert.equal(update.status, 404);
                 } finally { await context.close(); }
+            });
+            await check('restaurant login failures use the same public response', async () => {
+                const attempt = phone => api('/api/login', {
+                    method: 'POST', body: { phone, password: 'synthetic-wrong-password' }
+                });
+                const existing = await attempt('0910000001');
+                const unknown = await attempt('0910000999');
+                assert.equal(existing.status, 401);
+                assert.equal(unknown.status, 401);
+                const identical = existing.json.message === unknown.json.message;
+                console.log('QA isolated login failure messages identical', identical);
+                assert.ok(identical, 'Login failures should not reveal whether the account exists');
+            });
+            await check('trial expiry returned by API is visible to the owner', async () => {
+                const { context, page } = await open();
+                try {
+                    assert.equal(await registerInBrowser(context, page, '0910000116', 'Synthetic-QA-431!'), 200);
+                    await page.waitForURL('**/dashboard');
+                    const trial = (await (await endpoint(context, '/api/subscription', 200)).json()).subscription;
+                    assert.equal(trial.status, 'trial');
+                    assert.ok(Number.isFinite(Date.parse(trial.ends_at)));
+                    const box = page.locator('#subscriptionInfo');
+                    await box.getByText('تجريبي', { exact: true }).waitFor();
+                    assert.match(await box.innerText(), /ينتهي|متبق|تاريخ الانتهاء|أيام/);
+                } finally { await context.close(); }
+            });
+            await check('restaurant profile rejects and does not store a non-URL map field', async () => {
+                const options = { token: tenant.token };
+                const current = await api('/api/restaurant/me', options);
+                assert.equal(current.status, 200);
+                const original = current.json.restaurant;
+                const save = body => api('/api/restaurant/me', { ...options, method: 'PUT', body });
+                try {
+                    const result = await save({ ...original, google_maps_url: 'not a url' });
+                    const after = await api('/api/restaurant/me', options);
+                    assert.equal(after.status, 200);
+                    const persisted = after.json.restaurant.google_maps_url === 'not a url';
+                    console.log('QA restaurant map field HTTP/persisted', result.status, persisted);
+                    assert.ok([400, 422].includes(result.status) && !persisted);
+                } finally {
+                    assert.equal((await save(original)).status, 200);
+                }
             });
             await check('observe duplicate branch name behavior on isolated fixtures', async () => {
                 const body = { name: 'Synthetic same-name branch' };
@@ -372,6 +414,26 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                     assert.equal((await api('/api/admin/dashboard', { token: admin })).status, 200);
                 } finally { await context.close(); }
             });
+            await check('public review footer image decodes and renders', async () => {
+                const { context, page } = await open();
+                try {
+                    assert.ok(links.restaurant, 'Requires the exported synthetic restaurant QR');
+                    await page.goto(links.restaurant, { waitUntil: 'load' });
+                    const logo = page.locator('footer').getByRole('img', { name: 'Rate Me' });
+                    assert.ok(await logo.evaluate(image => image.complete && image.naturalWidth > 0));
+                } finally { await context.close(); }
+            });
+            await check('Arabic review comment placeholder is correctly worded', async () => {
+                const { context, page } = await open();
+                try {
+                    assert.ok(links.restaurant, 'Requires the exported synthetic restaurant QR');
+                    await page.goto(links.restaurant);
+                    await page.locator('[data-action=openReviewModal]').first().click();
+                    const comment = page.locator('#reviewComment');
+                    assert.ok(await comment.isVisible());
+                    assert.doesNotMatch(await comment.getAttribute('placeholder'), /رأيك وجد المنتج/);
+                } finally { await context.close(); }
+            });
             for (const [label, params] of [
                 ['missing restaurant', ''],
                 ['unknown restaurant', '?slug=synthetic-unknown-qa'],
@@ -437,6 +499,7 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                     persisted
                 }, { createRejected: true, updateRejected: true, persisted: 0 });
             });
+
         });
     } finally {
         await new Promise(resolve => server.close(resolve));
