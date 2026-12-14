@@ -169,7 +169,7 @@
                                 </span>
                             `
                     : safeMarkup`
-                                <span class="status-badge hidden">
+                                <span class="status-badge product-status-hidden">
                                     ⚫ مخفي
                                 </span>
                             `
@@ -263,7 +263,7 @@
                                     </span>
                                 `
                     : safeMarkup`
-                                    <span class="status-badge hidden">
+                                    <span class="status-badge product-status-hidden">
                                         مخفي
                                     </span>
                                 `

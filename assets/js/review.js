@@ -13,12 +13,15 @@ const requestedBranchSlug =
 
 let selectedBranchFromLink = null;
 
+function showReviewLinkError(text) {
+  const notice = document.getElementById('reviewLinkError');
+  notice.textContent = text;
+  notice.hidden = false;
+}
+
 window.addEventListener('DOMContentLoaded', async () => {
   if (!restaurantSlug) {
-    showToast(
-      Locale.REVIEWS.WRONG_LINK,
-      'warning'
-    );
+    showReviewLinkError('رابط التقييم غير صالح. تحقق من رمز QR.');
     return;
   }
 
@@ -41,11 +44,11 @@ async function loadPublicRestaurant() {
     selectedBranchFromLink =
       data.selected_branch || null;
 
-    if (!data.success) {
-      showToast(
-        Locale.REVIEWS.NOT_FOUND,
-        'warning'
-      );
+    if (!res.ok || !data.success || (requestedBranchSlug && !selectedBranchFromLink)) {
+      showReviewLinkError(requestedBranchSlug && res.status === 404
+        ? 'المطعم أو الفرع المطلوب غير موجود.'
+        : res.status === 404 ? 'المطعم المطلوب غير موجود.' : 'تعذر تحميل صفحة التقييم.');
+      return;
     }
 
     const restaurant = data.restaurant;
@@ -69,10 +72,7 @@ async function loadPublicRestaurant() {
 
   } catch (error) {
     console.error(error);
-    showToast(
-      Locale.REVIEWS.LOAD_RES_ERROR,
-      'warning'
-    );
+    showReviewLinkError('تعذر تحميل صفحة التقييم. حاول مرة أخرى.');
   }
 }
 

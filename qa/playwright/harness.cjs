@@ -307,6 +307,7 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                     const trial = (await (await endpoint(context, '/api/subscription', 200)).json()).subscription;
                     assert.equal(trial.status, 'trial');
                     assert.ok(Number.isFinite(Date.parse(trial.ends_at)));
+                    await page.locator('[data-section=restaurantSection]').click();
                     const box = page.locator('#subscriptionInfo');
                     await box.getByText('تجريبي', { exact: true }).waitFor();
                     assert.match(await box.innerText(), /ينتهي|متبق|تاريخ الانتهاء|أيام/);
@@ -446,10 +447,10 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                         if (params === null) {
                             const own = await api('/api/restaurant/me', { token: tenant.token });
                             url.searchParams.set('slug', own.json.restaurant.slug);
-                            url.searchParams.set('branch', '99999999');
+                            url.searchParams.set('branch', 'synthetic-unknown-branch');
                         }
                         await page.goto(url.href);
-                        await page.getByText(/لم يتم العثور|الرابط غير صالح|غير موجود|لا يمكن العثور/).first()
+                        await page.getByRole('alert').filter({ hasText: /غير صالح|غير موجود/ })
                             .waitFor({ state: 'visible' });
                         assert.equal(await page.locator('[data-action=openReviewModal]').count(), 0);
                     } finally { await context.close(); }

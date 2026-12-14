@@ -7,6 +7,7 @@ const cors = require('cors');
 const sessions = require('./services/sessionService');
 const db = require('./db');
 const bcrypt = require('bcryptjs');
+const isGoogleMapsUrl = require('./assets/js/common/maps');
 const { normalizePhone, validNewPassword, parseProductPrice } = require('./services/inputValidation');
 const WebSocket = require('ws');
 const multer = require('multer');
@@ -864,6 +865,10 @@ app.put('/api/restaurant/me', authenticate, async (req, res) => {
             phone,
             google_maps_url
         } = req.body;
+        if (!isGoogleMapsUrl(google_maps_url)) {
+            return res.status(400).json({ success: false, message: 'أدخل رابط HTTPS صالحاً من خرائط Google.' });
+        }
+
 
         const oldRestaurant = await db.query(
             `
@@ -1016,7 +1021,7 @@ app.get('/api/public/restaurant/:slug',
         if (restaurantResult.rows.length === 0) {
             return res.status(404).json({
                 success: false,
-                message: 'Restaurant not found'
+                message: 'المطعم المطلوب غير موجود'
             });
         }
 
@@ -1701,6 +1706,10 @@ app.post('/api/branches', authenticate, async (req, res) => {
             address,
             google_maps_url
         } = req.body;
+        if (!isGoogleMapsUrl(google_maps_url)) {
+            return res.status(400).json({ success: false, message: 'أدخل رابط HTTPS صالحاً من خرائط Google.' });
+        }
+
 
         const branchCheck = await subscriptionService.canAddBranch(
             req.user.restaurant_id
@@ -1762,6 +1771,10 @@ app.put('/api/branches/:id', authenticate, requireActiveSubscription, async (req
             address,
             google_maps_url
         } = req.body;
+        if (!isGoogleMapsUrl(google_maps_url)) {
+            return res.status(400).json({ success: false, message: 'أدخل رابط HTTPS صالحاً من خرائط Google.' });
+        }
+
 
         if (!name?.trim()) {
             return res.status(400).json({

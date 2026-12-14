@@ -574,6 +574,12 @@
                     null
             };
 
+            if (!isGoogleMapsUrl(payload.google_maps_url)) {
+                showToast('أدخل رابط HTTPS صالحاً من خرائط Google.', 'warning');
+                return;
+            }
+
+
             if (!payload.name) {
 
                 showToast(

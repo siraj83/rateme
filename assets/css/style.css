@@ -1140,7 +1140,7 @@ body.register-page {
   color: #166534;
 }
 
-.status-badge.hidden {
+.status-badge.product-status-hidden, .status-badge.hidden {
   background: #f3f4f6;
   color: #6b7280;
 }
