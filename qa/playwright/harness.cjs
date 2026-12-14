@@ -77,6 +77,11 @@ async function audit(label, verify) {
             '<h1>RateMe QA — ' + clean(label) + '</h1><table><thead><tr><th>Check</th><th>Status</th>' +
             '<th>ms</th><th>Error type</th></tr></thead><tbody>' + rows + '</tbody></table>' +
             '<p>Redacted browser evidence and requests above 6 seconds are in result.json.</p>');
+        console.log('QA measured slow requests', JSON.stringify(result.slowRequests));
+        console.log('QA redacted browser faults', JSON.stringify(result.faults.reduce((out, x) => {
+            out[x.type] = (out[x.type] || 0) + 1;
+            return out;
+        }, {})));
         for (const x of entries) console.log('QA', x.status, x.name, x.ms + ' ms', x.error || '');
     }
     assert.ok(entries.length && entries.every(x => x.status === 'PASS'), 'One or more browser checks failed; inspect QA report');
@@ -290,14 +295,14 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                         await page.locator(trigger).first().click();
                         await page.locator(container + ' canvas, ' + container + ' svg').first().waitFor({ state: 'visible' });
                         const qr = join(out, kind + '-qr.png');
-                        await page.locator(container).screenshot({ path: qr });
+                        const [download] = await Promise.all([page.waitForEvent('download'), page.locator(button).click()]);
+                        assert.match(download.suggestedFilename(), /\.png$/i);
+                        await download.saveAs(qr);
                         const url = new URL(execFileSync('zbarimg', ['--quiet', '--raw', qr], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim());
                         assert.equal(url.origin, origin);
                         assert.equal(url.pathname, '/review');
                         assert.ok(url.searchParams.get('slug'));
                         assert.equal(url.searchParams.has('branch'), kind === 'branch');
-                        const [download] = await Promise.all([page.waitForEvent('download'), page.locator(button).click()]);
-                        assert.match(download.suggestedFilename(), /\.png$/i);
                         links[kind] = url.href;
                     } finally { await context.close(); }
                 });
