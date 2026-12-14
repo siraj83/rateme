@@ -447,6 +447,13 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
 
     const { rows: [branch] } = await db.query('SELECT id FROM branches WHERE restaurant_id = $1', [tenant.restaurant]);
     const { rows: [product] } = await db.query("INSERT INTO products (restaurant_id, name) VALUES ($1, 'Fixture product') RETURNING id", [tenant.restaurant]);
+    if (process.env.QA_PLAYWRIGHT_FIXTURE === '1') {
+        await t.test('independent browser journeys on disposable PostgreSQL', async () => {
+            await require('../qa/playwright/harness.cjs').fixtureAudit({ app, api, admin, tenant, product, branch });
+        });
+        return;
+    }
+
     await t.test('sensitive HTTP responses reject cache revalidation and retain session boundaries', async () => {
         for (const [path, token] of [
             ['/API/ADMIN/DASHBOARD/', admin],

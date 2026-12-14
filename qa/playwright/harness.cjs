@@ -1,0 +1,258 @@
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const { readFile, mkdir, writeFile } = require('node:fs/promises');
+const { once } = require('node:events');
+const { createServer } = require('node:https');
+const { join } = require('node:path');
+const { chromium } = require('playwright-core');
+const cfg = require('./config.cjs');
+
+const clean = value => String(value).replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+})[c]);
+const routeGroup = value => {
+    const path = new URL(value).pathname;
+    if (path.startsWith('/assets/')) return '/assets/*';
+    if (path.startsWith('/api/public/restaurant/')) return '/api/public/restaurant/:slug';
+    if (path.startsWith('/api/products/')) return '/api/products/:id/*';
+    if (/^\/api\/admin\/subscriptions\//.test(path)) return '/api/admin/subscriptions/:id/*';
+    return /^\/(?:admin(?:-login)?|dashboard|login|register|review|health|api\/(?:login|register|admin\/(?:login|dashboard|plans|restaurants|platform-settings)|restaurant\/me|branches|products|subscription|dashboard\/stats|session\/[a-z/]+))?$/.test(path)
+        ? path : '/other';
+};
+
+async function audit(label, verify) {
+    const out = join(cfg.artifacts, label);
+    await mkdir(out, { recursive: true, mode: 0o700 });
+    const entries = [], network = [], faults = [];
+    async function check(name, action) {
+        const start = performance.now();
+        try {
+            await action();
+            entries.push({ name, status: 'PASS', ms: Math.round(performance.now() - start) });
+        } catch (error) {
+            entries.push({
+                name, status: 'FAIL', ms: Math.round(performance.now() - start),
+                error: error.code || error.name || 'Error'
+            });
+        }
+    }
+    function capture(page, origin) {
+        page.on('response', async response => {
+            const url = new URL(response.url());
+            if (url.origin !== origin) return;
+            const req = response.request();
+            await response.finished().catch(() => {});
+            const timing = req.timing();
+            network.push({ method: req.method(), route: routeGroup(url), status: response.status(),
+                ms: timing.responseEnd < 0 ? null : Math.round(timing.responseEnd) });
+        });
+        page.on('requestfailed', request => {
+            const local = new URL(request.url()).origin === origin;
+            faults.push({ type: 'requestfailed', route: local ? routeGroup(request.url()) : 'external-resource' });
+        });
+        page.on('pageerror', () => faults.push({ type: 'pageerror' }));
+        page.on('console', message => {
+            if (message.type() === 'error') faults.push({ type: 'console-error' });
+        });
+    }
+    let browser;
+    try {
+        assert.ok(cfg.chrome, 'CHROME_BIN required');
+        browser = await chromium.launch({ executablePath: cfg.chrome, chromiumSandbox: true });
+        const version = await browser.newPage();
+        try {
+            await version.goto('chrome://sandbox');
+            assert.match(await version.locator('body').innerText(), /Seccomp-BPF sandbox\s+Yes/i);
+        } finally {
+            await version.close();
+        }
+        await verify({ browser, check, capture, out });
+    } finally {
+        await browser?.close();
+        const result = { label, entries, network, faults, slowRequests: network.filter(x => x.ms > cfg.budgetMs) };
+        await writeFile(join(out, 'result.json'), JSON.stringify(result, null, 2));
+        const rows = entries.map(x => '<tr><td>' + clean(x.name) + '</td><td>' + clean(x.status) +
+            '</td><td>' + x.ms + '</td><td>' + clean(x.error || '') + '</td></tr>').join('');
+        await writeFile(join(out, 'index.html'), '<!doctype html><meta charset="utf-8"><title>RateMe QA</title>' +
+            '<h1>RateMe QA — ' + clean(label) + '</h1><table><thead><tr><th>Check</th><th>Status</th>' +
+            '<th>ms</th><th>Error type</th></tr></thead><tbody>' + rows + '</tbody></table>' +
+            '<p>Redacted browser evidence and requests above 6 seconds are in result.json.</p>');
+        for (const x of entries) console.log('QA', x.status, x.name, x.ms + ' ms', x.error || '');
+    }
+    assert.ok(entries.length && entries.every(x => x.status === 'PASS'), 'One or more browser checks failed; inspect QA report');
+}
+
+async function geometry(page) {
+    return page.evaluate(() => ({
+        width: innerWidth,
+        content: document.documentElement.scrollWidth,
+        direction: getComputedStyle(document.body).direction
+    }));
+}
+
+async function publicAudit() {
+    const origin = 'https://rateme.ly';
+    await audit('public-production', async ({ browser, check, capture, out }) => {
+        // Public and read-only. No accounts, cookies supplied by a fixture, or mutation calls.
+        for (const [label, size] of Object.entries(cfg.viewports)) {
+            const context = await browser.newContext({ viewport: size, isMobile: size.width <= 768,
+                hasTouch: size.width <= 768, serviceWorkers: 'block' });
+            try {
+                await context.route('**/*', r => ['GET', 'HEAD'].includes(r.request().method()) ? r.continue() : r.abort());
+                const page = await context.newPage();
+                capture(page, origin);
+                for (const route of ['/', '/register', '/login', '/admin-login']) {
+                    await check(label + ' ' + route, async () => {
+                        assert.equal((await page.goto(origin + route, { waitUntil: 'domcontentloaded', timeout: cfg.timeout })).status(), 200);
+                        const g = await geometry(page);
+                        if (g.content > g.width + 1) {
+                            await page.screenshot({ path: join(out, label + '-' + (route.slice(1) || 'home') + '-overflow.png') });
+                        }
+                        assert.equal(g.direction, 'rtl');
+                        assert.ok(g.content <= g.width + 1, 'Horizontal overflow');
+                    });
+                }
+            } finally {
+                await context.close();
+            }
+        }
+    });
+}
+
+async function fixtureAudit({ app, api, admin, tenant, product, branch }) {
+    assert.equal(process.env.QA_PLAYWRIGHT_FIXTURE, '1');
+    assert.equal(new URL(process.env.TEST_DATABASE_URL).hostname, '127.0.0.1');
+    const tls = process.env.FINAL_ACCEPTANCE_TLS_DIR;
+    const server = createServer({
+        key: await readFile(join(tls, 'key.pem')),
+        cert: await readFile(join(tls, 'cert.pem'))
+    }, app);
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const origin = 'https://127.0.0.1:' + server.address().port;
+    try {
+        await audit('isolated-fixtures', async ({ browser, check, capture, out }) => {
+            async function open() {
+                const context = await browser.newContext({ ignoreHTTPSErrors: true,
+                    viewport: cfg.viewports.laptop, serviceWorkers: 'block' });
+                const page = await context.newPage();
+                page.setDefaultTimeout(cfg.timeout);
+                capture(page, origin);
+                return { context, page };
+            }
+            async function signIn(page, kind) {
+                const platform = kind === 'admin';
+                await page.goto(origin + (platform ? '/admin-login' : '/login'));
+                await page.locator(platform ? '#username' : '#phone').fill(platform ? 'fixture-admin' : '0910000001');
+                await page.locator('#password').fill(platform ? 'fixture-admin-password' : 'fixture-sign-in-password');
+                await Promise.all([
+                    page.waitForURL(platform ? '**/admin' : '**/dashboard'),
+                    page.locator(platform ? '#adminLoginBtn' : '#loginBtn').click()
+                ]);
+            }
+            async function endpoint(context, path, status) {
+                const response = await context.request.get(origin + path, { headers: { 'if-none-match': '*' } });
+                assert.equal(response.status(), status);
+                assert.equal(response.headers()['cache-control'], 'no-store');
+                return response;
+            }
+            await check('restaurant sign-in, protected reads, UI navigation and logout', async () => {
+                const { context, page } = await open();
+                try {
+                    await signIn(page, 'restaurant');
+                    for (const section of ['restaurantSection', 'branchesSection', 'productsSection']) {
+                        await page.locator('[data-section=' + section + ']').click();
+                        await page.locator('#' + section).waitFor({ state: 'visible' });
+                    }
+                    for (const path of ['/api/restaurant/me', '/api/branches', '/api/products', '/api/subscription']) {
+                        await endpoint(context, path, 200);
+                    }
+                    assert.ok((await context.cookies()).some(x => x.httpOnly && x.secure));
+                    await endpoint(context, '/api/admin/dashboard', 401);
+                    await Promise.all([page.waitForURL('**/login'), page.locator('#logoutBtn').click()]);
+                    await endpoint(context, '/api/products', 401);
+                } finally { await context.close(); }
+            });
+            await check('admin sign-in, billing/settings reads and logout', async () => {
+                const { context, page } = await open();
+                try {
+                    await signIn(page, 'admin');
+                    for (const path of ['/api/admin/dashboard', '/api/admin/plans', '/api/admin/platform-settings']) {
+                        await endpoint(context, path, 200);
+                    }
+                    await endpoint(context, '/api/products', 401);
+                    await Promise.all([page.waitForURL('**/admin-login'), page.locator('#logoutBtn').click()]);
+                    await endpoint(context, '/api/admin/dashboard', 401);
+                } finally { await context.close(); }
+            });
+            const links = {};
+            const qrCases = [
+                ['restaurant', '[data-section=qrSection]', '#restaurantQrContainer', '#downloadQrBtn'],
+                ['branch', '.branch-qr-btn', '#qrContainer', '#downloadBranchQrBtn']
+            ];
+            for (const [kind, trigger, container, button] of qrCases) {
+                await check(kind + ' QR render, image decode and download', async () => {
+                    const { context, page } = await open();
+                    try {
+                        await signIn(page, 'restaurant');
+                        if (kind === 'branch') await page.locator('[data-section=branchesSection]').click();
+                        await page.locator(trigger).first().click();
+                        await page.locator(container + ' canvas, ' + container + ' svg').first().waitFor({ state: 'visible' });
+                        const qr = join(out, kind + '-qr.png');
+                        await page.locator(container).screenshot({ path: qr });
+                        const url = new URL(execFileSync('zbarimg', ['--quiet', '--raw', qr], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim());
+                        assert.equal(url.origin, origin);
+                        assert.equal(url.pathname, '/review');
+                        assert.ok(url.searchParams.get('slug'));
+                        assert.equal(url.searchParams.has('branch'), kind === 'branch');
+                        const [download] = await Promise.all([page.waitForEvent('download'), page.locator(button).click()]);
+                        assert.match(download.suggestedFilename(), /\.png$/i);
+                        links[kind] = url.href;
+                    } finally { await context.close(); }
+                });
+            }
+            await check('customer validation, review submit, duplicate and analytics', async () => {
+                const profile = await api('/api/restaurant/me', { token: tenant.token });
+                const fallback = origin + '/review?slug=' + encodeURIComponent(profile.json.restaurant.slug);
+                const { context, page } = await open();
+                try {
+                    await page.goto(links.branch || links.restaurant || fallback);
+                    await page.locator('[data-action=openReviewModal]').first().click();
+                    assert.equal(await page.locator('#reviewerName').evaluate(x => x.validity.valueMissing), true);
+                    await page.locator('#reviewerName').fill('Synthetic Browser QA');
+                    if (await page.locator('#branchSelect').isVisible()) await page.locator('#branchSelect').selectOption({ index: 1 });
+                    const [sent] = await Promise.all([
+                        page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith('/reviews')),
+                        page.locator('#reviewForm button[type=submit]').click()
+                    ]);
+                    assert.equal(sent.status(), 200);
+                    await page.locator('#thankYouModal').waitFor({ state: 'visible' });
+                    await page.reload();
+                    await page.locator('[data-action=openReviewModal]').first().click();
+                    await page.locator('#reviewerName').fill('Synthetic Browser QA');
+                    if (await page.locator('#branchSelect').isVisible()) await page.locator('#branchSelect').selectOption({ index: 1 });
+                    const [duplicate] = await Promise.all([
+                        page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith('/reviews')),
+                        page.locator('#reviewForm button[type=submit]').click()
+                    ]);
+                    assert.equal(duplicate.status(), 409);
+                    const rated = await api('/api/products/' + product.id + '/rating-summary');
+                    assert.equal(Number(rated.json.summary.total_reviews), 1);
+                    for (const field of ['avg_taste', 'avg_presentation', 'avg_price', 'avg_rating']) {
+                        assert.equal(Number(rated.json.summary[field]), 5);
+                    }
+                    const stats = await api('/api/dashboard/stats', { token: tenant.token });
+                    assert.equal(Number(stats.json.stats.total_reviews), 1);
+                    const point = await api('/api/dashboard/branch-stats', { token: tenant.token });
+                    assert.equal(Number(point.json.branches.find(x => x.id === branch.id).avg_rating), 5);
+                    assert.equal((await api('/api/admin/dashboard', { token: admin })).status, 200);
+                } finally { await context.close(); }
+            });
+        });
+    } finally {
+        await new Promise(resolve => server.close(resolve));
+    }
+}
+
+module.exports = { fixtureAudit };
+if (require.main === module) publicAudit().catch(() => { process.exitCode = 1; });
