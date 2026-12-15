@@ -1546,7 +1546,7 @@ app.post('/api/register', registerLimiter, writeFreeze.requireOpen, sessions.pro
             });
         }
 
-        const slug = 'restaurant-' + Date.now();
+        const slug = 'restaurant-' + req.registrationId;
 
         const restaurantResult = await client.query(
             `
