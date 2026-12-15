@@ -176,7 +176,8 @@
                 }
                 </td>
 
-                <td class="actions">
+                <td>
+                  <div class="actions">
                     <button
                         class="edit-btn"
                         data-action="openEditModal" data-arg="${product.id}"
@@ -194,10 +195,10 @@
                     <button
                         class="btn"
                         data-action="showReviews" data-arg="${product.id}"
-                        style="margin-top:5px;"
                     >
                         التقييمات
                     </button>
+                  </div>
                 </td>
             `);
 

@@ -1,3 +1,4 @@
+const reviewLocale = window.AppLocale;
 let currentProducts = [];
 let selectedProductName = '';
 
@@ -282,7 +283,7 @@ reviewForm.addEventListener('submit', async (e) => {
 
   if (!selectedBranchId) {
     showToast(
-      Locale.REVIEWS.CHOISE_BRANCH,
+      reviewLocale.REVIEWS.CHOISE_BRANCH,
       'warning'
     );
     return;
@@ -343,7 +344,7 @@ reviewForm.addEventListener('submit', async (e) => {
 
     if (!data.success) {
       showToast(
-        data.message || Locale.REVIEWS.SEND_ERROR,
+        data.message || reviewLocale.REVIEWS.SEND_ERROR,
         'error'
       );
       return;
@@ -363,7 +364,7 @@ reviewForm.addEventListener('submit', async (e) => {
   } catch (error) {
     console.error(error);
     showToast(
-        Locale.REVIEWS.SEND_ERROR,
+        reviewLocale.REVIEWS.SEND_ERROR,
         'error'
       );
   } finally {

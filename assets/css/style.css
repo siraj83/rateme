@@ -310,6 +310,44 @@ body {
   white-space: nowrap;
 }
 
+/* Keep desktop content bounded beside the fixed sidebar and let table cells wrap. */
+@media (min-width: 769px) {
+  .restaurant-dashboard .main {
+    min-width: 0;
+  }
+
+  .restaurant-dashboard .page-header h1 {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .restaurant-dashboard #products .table-responsive {
+    max-width: 100%;
+  }
+
+  .restaurant-dashboard #productsTable {
+    min-width: 520px;
+  }
+
+  .restaurant-dashboard #productsTable :is(th, td) {
+    padding: 9px clamp(6px, 1vw, 12px);
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .restaurant-dashboard #productsTable .actions {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(4.5rem, 1fr));
+    gap: 6px;
+  }
+
+  .restaurant-dashboard #productsTable .actions button {
+    min-width: 0;
+    padding: 7px 8px;
+    margin: 0;
+  }
+}
+
 .products-table th {
   background: #f9f9f9;
   color: var(--text-main);

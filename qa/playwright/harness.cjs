@@ -468,6 +468,7 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                         page.locator('#reviewForm button[type=submit]').click()
                     ]);
                     assert.equal(duplicate.status(), 409);
+                    await page.locator('#toast-container .toast').waitFor({ state: 'visible' });
                     const anonymous = await api('/api/products/' + product.id + '/reviews', { token: tenant.token });
                     assert.equal(anonymous.status, 200);
                     assert.equal(anonymous.json.reviews[0].customer_name, null);
@@ -810,6 +811,78 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                     const removals = storageCalls.slice(start).filter(call => call.method === 'DELETE')
                         .flatMap(call => JSON.parse(call.body).prefixes);
                     assert.deepEqual(removals, [first, second].map(item => new URL(item.image_url).pathname.split('/fixture-images/')[1]));
+                } finally { await context.close(); }
+            });
+
+            await check('desktop product controls remain in bounds at all widths and effective zoom levels', async () => {
+                const { context, page } = await open();
+                const fixtureName = 'طبق القبول العربي';
+                const longName = fixtureName + ' ' + 'ساندويتش مشوي بالتوابل والأعشاب '.repeat(8);
+                const { rows: [item] } = await db.query(
+                    'INSERT INTO products(restaurant_id,name,price,is_visible) VALUES($1,$2,123.45,false) RETURNING id',
+                    [tenant.restaurant, longName]);
+                await db.query(`INSERT INTO reviews(product_id,branch_id,device_token,idempotency_key,rating,
+                    taste_rating,presentation_rating,price_rating,customer_name)
+                    VALUES($1,$2,$3,$4,4,5,4,3,'Synthetic layout')`,
+                [item.id, branch.id, require('node:crypto').randomUUID(), require('node:crypto').randomUUID()]);
+                try {
+                    await signIn(page, 'restaurant');
+                    await page.locator('[data-section=productsSection]').click();
+                    const add = page.getByRole('button', { name: 'إضافة منتج' });
+                    const desktopRow = page.getByRole('row').filter({ hasText: fixtureName });
+                    const mobileCard = page.locator('#productsMobileList .mobile-product-card').filter({ hasText: fixtureName });
+                    await page.setViewportSize({ width: 1024, height: 768 });
+                    await desktopRow.waitFor();
+                    await page.evaluate(() => document.body.classList.remove('restaurant-dashboard'));
+                    await page.screenshot({ path: join(out, 'bug-18-before-1024.png') });
+                    await page.evaluate(() => document.body.classList.add('restaurant-dashboard'));
+
+                    const physical = [[1920,1080],[1600,900],[1536,864],[1440,900],[1366,768],[1280,720],[1024,768]];
+                    const sizes = physical.flatMap(([width, height]) => [100,125,150].map(zoom => ({
+                        width: Math.round(width * 100 / zoom), height: Math.round(height * 100 / zoom), label: width + '@' + zoom
+                    })));
+                    sizes.push(...[820, 900, 768, 390, 360].map(width => ({ width, height: 800, label: String(width) })));
+                    for (const { width, height, label } of sizes) {
+                        await page.setViewportSize({ width, height });
+                        const bounds = await page.evaluate(() => {
+                            const rect = selector => document.querySelector(selector).getBoundingClientRect().toJSON();
+                            const wrapper = document.querySelector('#products .table-responsive');
+                            return { add: rect('#addProductBtn'), main: rect('.main'), card: rect('#products'),
+                                sidebar: rect('.sidebar'), wrapper: wrapper.getBoundingClientRect().toJSON(),
+                                overflow: wrapper.scrollWidth > wrapper.clientWidth,
+                                scrollable: getComputedStyle(wrapper).overflowX === 'auto',
+                                edge: document.documentElement.clientWidth, rtl: getComputedStyle(document.body).direction };
+                        });
+                        assert.equal(bounds.rtl, 'rtl');
+                        const inside = (rect, left, right) => rect.left >= left - 1 && rect.right <= right + 1;
+                        assert.ok(inside(bounds.add, 0, bounds.edge), 'Add Product clipped ' + label);
+                        assert.ok(inside(bounds.card, bounds.main.left, bounds.main.right), 'Product card exceeds main ' + label);
+                        assert.ok(inside(bounds.card, 0, bounds.edge), 'Product card clipped ' + label);
+                        if (width > 992) assert.ok(bounds.main.right <= bounds.sidebar.left + 1, 'Sidebar overlaps ' + label);
+                        if (width > 768) {
+                            assert.ok(inside(bounds.wrapper, bounds.card.left, bounds.card.right), 'Wrapper exceeds card ' + label);
+                            if (bounds.overflow) assert.ok(bounds.scrollable, 'Table overflow is not scrollable ' + label);
+                        }
+                        const product = width > 768 ? desktopRow : mobileCard;
+                        await product.getByText(/مخفي/).waitFor({ state: 'visible' });
+                        for (const name of ['تعديل', 'حذف', 'التقييمات']) {
+                            const button = product.getByRole('button', { name: new RegExp(name) });
+                            await button.scrollIntoViewIfNeeded();
+                            await button.click({ trial: true });
+                            const rect = await button.boundingBox();
+                            const container = await (width > 768
+                                ? page.locator('#products .table-responsive')
+                                : page.locator('#products')).boundingBox();
+                            assert.ok(rect.x >= container.x - 2 &&
+                                rect.x + rect.width <= Math.min(bounds.edge, container.x + container.width) + 2,
+                            name + ' clipped ' + label);
+                        }
+                        if (['1920@100','1024@100','1280@150','390'].includes(label)) {
+                            await add.scrollIntoViewIfNeeded();
+                            await page.screenshot({ path: join(out, 'bug-18-after-' + label.replace('@','-') + '.png') });
+                        }
+                    }
+                    console.log('QA products layout variants passed', sizes.length);
                 } finally { await context.close(); }
             });
 

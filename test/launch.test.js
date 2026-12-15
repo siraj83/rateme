@@ -83,7 +83,7 @@ test('review form ignores a double submit and reuses the request ID after a fail
         querySelector: () => button
     };
     runInNewContext(await readFile(require.resolve('../assets/js/review.js'), 'utf8'), {
-        window: { location: { search: '' }, addEventListener() {} },
+        window: { location: { search: '' }, AppLocale: { REVIEWS: { SEND_ERROR: 'Try again' } }, addEventListener() {} },
         document: {
             getElementById: id => ({
                 reviewForm: form,
@@ -93,7 +93,7 @@ test('review form ignores a double submit and reuses the request ID after a fail
             })[id] || { value: '5' }
         },
         crypto: webcrypto, URLSearchParams, TextEncoder, localStorage: storage(), sessionStorage: storage(),
-        Locale: { REVIEWS: { SEND_ERROR: 'Try again' } }, showToast() {}, console,
+        showToast() {}, console,
         fetch: (_url, request) => {
             posted.push(JSON.parse(request.body));
             return new Promise(resolve => {
