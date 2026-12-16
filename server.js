@@ -74,6 +74,7 @@ app.get('/health', async (req, res) => {
     try {
         const result = await db.withContext({ scope: 'readiness' },
             () => db.query(`SELECT rateme_access.ready()
+                AND rateme_access.release_validation_ready()
                 AND row_security_active('rateme_access.sessions')
                 AND has_table_privilege('rateme_access.sessions','SELECT')
                 AND has_table_privilege('rateme_access.sessions','INSERT')
@@ -504,7 +505,10 @@ app.post('/api/login', restaurantLoginLimiter, sessions.protect('guest'), async 
         res.json({ success: true, user: identity });
 
     } catch (error) {
-        console.error(error);
+        if (error.code === 'RM401') {
+            return res.status(401).json({ success: false, message: 'بيانات الدخول غير صحيحة' });
+        }
+        console.error(error.code);
 
         res.status(500).json({
             success: false,
@@ -598,43 +602,43 @@ app.post('/api/products', authenticate, async (req, res) => {
             return res.status(400).json({ success: false, message: 'أدخل سعراً صالحاً غير سالب.' });
         }
 
-        const productCheck = await subscriptionService.canAddProduct(
-            req.user.restaurant_id
-        );
+        const outcome = await db.withRestaurantCapacity(req.user.restaurant_id, async client => {
+            const productCheck = await subscriptionService.canAddProduct(
+                req.user.restaurant_id, client
+            );
 
-        if (!productCheck.ok) {
-            return res.status(403).json({
-                success: false,
-                message: productCheck.message
-            });
-        }
+            if (!productCheck.ok) return productCheck;
 
-        const result = await db.query(
-            `
-            INSERT INTO products
-            (
-                restaurant_id,
-                name,
-                price,
-                image_url,
-                is_visible
-            )
-            VALUES
-            ($1,$2,$3,$4,$5)
-            RETURNING *
-            `,
-            [
-                req.user.restaurant_id,
-                name,
-                validPrice,
-                image_url || null,
-                is_visible !== false
-            ]
-        );
+            const result = await client.query(
+                `
+                INSERT INTO products
+                (
+                    restaurant_id,
+                    name,
+                    price,
+                    image_url,
+                    is_visible
+                )
+                VALUES
+                ($1,$2,$3,$4,$5)
+                RETURNING *
+                `,
+                [
+                    req.user.restaurant_id,
+                    name,
+                    validPrice,
+                    image_url || null,
+                    is_visible !== false
+                ]
+            );
+
+            return { ok: true, product: result.rows[0] };
+        });
+        if (!outcome.ok) return res.status(403).json({ success: false, message: outcome.message });
 
         res.json({
             success: true,
-            product: result.rows[0]
+            product: outcome.product
         });
 
     } catch (error) {
@@ -1712,49 +1716,49 @@ app.post('/api/branches', authenticate, async (req, res) => {
         }
 
 
-        const branchCheck = await subscriptionService.canAddBranch(
-            req.user.restaurant_id
-        );
+        const outcome = await db.withRestaurantCapacity(req.user.restaurant_id, async client => {
+            const branchCheck = await subscriptionService.canAddBranch(
+                req.user.restaurant_id, client
+            );
 
-        if (!branchCheck.ok) {
-            return res.status(403).json({
-                success: false,
-                message: branchCheck.message
-            });
-        }
+            if (!branchCheck.ok) return branchCheck;
 
-        const branchSlug = await createUniqueBranchSlug(
-            db,
-            req.user.restaurant_id,
-            name
-        );
-
-        const result = await db.query(
-            `
-            INSERT INTO branches
-            (
-                restaurant_id,
-                name,
-                slug,
-                address,
-                google_maps_url
-            )
-            VALUES
-            ($1,$2,$3,$4,$5)
-            RETURNING *
-            `,
-            [
+            const branchSlug = await createUniqueBranchSlug(
+                client,
                 req.user.restaurant_id,
-                name,
-                branchSlug,
-                address || null,
-                google_maps_url || null
-            ]
-        );
+                name
+            );
+
+            const result = await client.query(
+                `
+                INSERT INTO branches
+                (
+                    restaurant_id,
+                    name,
+                    slug,
+                    address,
+                    google_maps_url
+                )
+                VALUES
+                ($1,$2,$3,$4,$5)
+                RETURNING *
+                `,
+                [
+                    req.user.restaurant_id,
+                    name,
+                    branchSlug,
+                    address || null,
+                    google_maps_url || null
+                ]
+            );
+
+            return { ok: true, branch: result.rows[0] };
+        });
+        if (!outcome.ok) return res.status(403).json({ success: false, message: outcome.message });
 
         res.json({
             success: true,
-            branch: result.rows[0]
+            branch: outcome.branch
         });
 
     } catch (error) {
@@ -1954,63 +1958,62 @@ app.put(
     authenticate,
     async (req, res) => {
         try {
-            const branchResult = await db.query(
-                `
-                SELECT
-                    id,
-                    name,
-                    is_active
-                FROM branches
-                WHERE id = $1
-                  AND restaurant_id = $2
-                  AND is_active = FALSE
-                LIMIT 1
-                `,
-                [
-                    req.params.id,
-                    req.user.restaurant_id
-                ]
-            );
-
-            if (!branchResult.rows.length) {
-                return res.status(404).json({
-                    success: false,
-                    message: 'الفرع المؤرشف غير موجود'
-                });
-            }
-
-            const branchCheck =
-                await subscriptionService.canAddBranch(
-                    req.user.restaurant_id
+            const outcome = await db.withRestaurantCapacity(req.user.restaurant_id, async client => {
+                const branchResult = await client.query(
+                    `
+                    SELECT
+                        id,
+                        name,
+                        is_active
+                    FROM branches
+                    WHERE id = $1
+                      AND restaurant_id = $2
+                      AND is_active = FALSE
+                    LIMIT 1
+                    `,
+                    [
+                        req.params.id,
+                        req.user.restaurant_id
+                    ]
                 );
 
-            if (!branchCheck.ok) {
-                return res.status(403).json({
-                    success: false,
-                    message: branchCheck.message
-                });
-            }
+                if (!branchResult.rows.length) {
+                    return { status: 404, message: 'الفرع المؤرشف غير موجود' };
+                }
 
-            const result = await db.query(
-                `
-                UPDATE branches
-                SET
-                    is_active = TRUE,
-                    updated_at = NOW()
-                WHERE id = $1
-                  AND restaurant_id = $2
-                  AND is_active = FALSE
-                RETURNING *
-                `,
-                [
-                    req.params.id,
-                    req.user.restaurant_id
-                ]
-            );
+                const branchCheck =
+                    await subscriptionService.canAddBranch(
+                        req.user.restaurant_id, client
+                    );
+
+                if (!branchCheck.ok) {
+                    return { status: 403, message: branchCheck.message };
+                }
+
+                const result = await client.query(
+                    `
+                    UPDATE branches
+                    SET
+                        is_active = TRUE,
+                        updated_at = NOW()
+                    WHERE id = $1
+                      AND restaurant_id = $2
+                      AND is_active = FALSE
+                    RETURNING *
+                    `,
+                    [
+                        req.params.id,
+                        req.user.restaurant_id
+                    ]
+                );
+
+                return { branch: result.rows[0] };
+            });
+            if (outcome.status) return res.status(outcome.status).json({ success: false, message: outcome.message });
 
             res.json({
                 success: true,
-                branch: result.rows[0],
+                branch: outcome.branch,
                 message: 'تمت إعادة تنشيط الفرع'
             });
 
