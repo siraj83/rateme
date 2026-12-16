@@ -1,11 +1,11 @@
 const assert = require('node:assert/strict');
-const { randomUUID, webcrypto } = require('node:crypto');
+const { randomBytes, randomUUID, webcrypto } = require('node:crypto');
 const { readFile } = require('node:fs/promises');
 const { once } = require('node:events');
 const { spawn, spawnSync } = require('node:child_process');
 const { mkdtempSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
-const { join } = require('node:path');
+const { join, resolve } = require('node:path');
 const { test } = require('node:test');
 const { runInNewContext } = require('node:vm');
 const { submitReview } = require('../services/reviewService');
@@ -342,18 +342,17 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
     const hash = await require('bcryptjs').hash('fixture-admin-password', 4);
     await db.query("INSERT INTO platform_admins (username,password_hash) VALUES ('fixture-admin',$1)", [hash]);
     const base = `http://127.0.0.1:${server.address().port}`;
-    const origin = base.replace('http:', 'https:');
     function cookies(response) {
         return response.headers.getSetCookie().filter(value => !value.includes('Expires=Thu, 01 Jan 1970'))
             .map(value => value.split(';')[0]).join('; ');
     }
-    async function api(path, { method = 'GET', token, body, wrongOrigin, skipCsrf, wrongCsrf, requestHeaders } = {}) {
-        const headers = { 'x-forwarded-proto': 'https', origin: wrongOrigin || origin, ...requestHeaders };
+    async function api(path, { method = 'GET', token, body, wrongOrigin, skipCsrf, wrongCsrf, requestHeaders, root = base } = {}) {
+        const headers = { 'x-forwarded-proto': 'https', origin: wrongOrigin || root.replace('http:', 'https:'), ...requestHeaders };
         if (token) headers.cookie = token.cookie;
         if (body && !(body instanceof FormData)) headers['content-type'] = 'application/json';
         const bootstrap = ['/api/admin/login','/api/login','/api/register'].includes(path);
         if (!skipCsrf && method !== 'GET' && (token || bootstrap)) {
-            const csr = await fetch(base + '/api/session/csrf/' + (bootstrap ? 'guest' : token.kind), {
+            const csr = await fetch(root + '/api/session/csrf/' + (bootstrap ? 'guest' : token.kind), {
                 headers: { 'x-forwarded-proto': 'https', ...(token ? { cookie: token.cookie } : {}) }
             });
             if (csr.ok) {
@@ -361,7 +360,7 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
                 if (bootstrap) headers.cookie = cookies(csr);
             }
         }
-        const response = await fetch(base + path, { method, headers, body: body instanceof FormData ? body : body && JSON.stringify(body) });
+        const response = await fetch(root + path, { method, headers, body: body instanceof FormData ? body : body && JSON.stringify(body) });
         const content = response.headers.get('content-type') === 'application/pdf'
             ? Buffer.from(await response.arrayBuffer()) : await response.text();
         const kind = path.includes('/admin/login') ? 'admin' : 'restaurant';
@@ -493,6 +492,49 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
         return;
     }
 
+    await t.test('V1.0.0 reads forward-migrated data and preserves session and finance controls',
+        { skip: !process.env.V1_BASELINE_SOURCE }, async () => {
+        const source = resolve(process.env.V1_BASELINE_SOURCE);
+        const oldApp = require(join(source, 'server.js'));
+        const oldServer = oldApp.listen(0, '127.0.0.1');
+        await once(oldServer, 'listening');
+        const root = 'http://127.0.0.1:' + oldServer.address().port;
+        const { rows: [branch] } = await db.query('SELECT id FROM branches WHERE restaurant_id=$1', [tenant.restaurant]);
+        const { rows: [fixture] } = await db.query(
+            "INSERT INTO products(restaurant_id,name) VALUES ($1,'Legacy recovery fixture') RETURNING id",
+            [tenant.restaurant]);
+        const { rows: [review] } = await db.query(`
+            INSERT INTO reviews(product_id,branch_id,device_token,idempotency_key,rating,
+                taste_rating,presentation_rating,price_rating,customer_name)
+            VALUES ($1,$2,$3,$4,5,5,5,5,NULL) RETURNING id
+        `, [fixture.id, branch.id, randomUUID(), randomUUID()]);
+        try {
+            const oldLogin = await api('/api/login', { root, method: 'POST',
+                body: { phone: legacyLogins[0].phone, password: 'legacy-fixture-password' } });
+            assert.equal(oldLogin.status, 200);
+            assert.equal((await api('/api/restaurant/me', { token: oldLogin.session })).status, 200);
+            const path = '/api/products/' + fixture.id + '/reviews';
+            assert.equal((await api(path, { root, token: tenant.token })).json.reviews[0].customer_name, null);
+            await freeze();
+            try {
+                const frozen = await api('/api/admin/subscriptions/' + subscription.id, {
+                    root, method: 'PUT', token: admin, body: { status: 'suspended' }
+                });
+                assert.equal(frozen.status, 503);
+            } finally {
+                const evidence = await financialManifest();
+                await approve(evidence);
+                await resume(evidence);
+            }
+            assert.equal((await api(path, { token: tenant.token })).json.reviews[0].id, review.id);
+        } finally {
+            await new Promise(resolve => oldServer.close(resolve));
+            await require(join(source, 'db.js')).end();
+            await db.query('DELETE FROM reviews WHERE id=$1', [review.id]);
+            await db.query('DELETE FROM products WHERE id=$1', [fixture.id]);
+        }
+    });
+
     await t.test('account disable serializes against session issuance and leaves the other account usable', async () => {
         const [target, unaffected] = legacyLogins;
         const login = user => api('/api/login', { method: 'POST',
@@ -509,9 +551,22 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
             await operator.query('BEGIN');
             const { rows: [result] } = await operator.query(disable, args);
             assert.equal(result.revoked, 1);
-            const waiting = login(target);
+            const digest = randomBytes(32).toString('hex');
+            const waiting = appDb.withContext({ scope: 'session', target: digest }, () => appDb.query(
+                "INSERT INTO rateme_access.sessions VALUES ($1,'restaurant',$2,now()+interval '1 hour')",
+                [digest, { user_id: target.user, restaurant_id: target.restaurant }]));
+            const rejected = assert.rejects(waiting, { code: 'RM401' });
+            let blocked = false;
+            for (let attempt = 0; attempt < 100 && !blocked; attempt += 1) {
+                const { rows: [state] } = await db.query(
+                    'SELECT EXISTS (SELECT FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))) AS blocked',
+                    [operator.processID]);
+                blocked = state.blocked;
+                if (!blocked) await new Promise(resolve => setTimeout(resolve, 10));
+            }
             await operator.query('COMMIT');
-            assert.equal((await waiting).status, 401);
+            await rejected;
+            assert.equal(blocked, true);
         } finally {
             await operator.query('ROLLBACK');
             operator.release();

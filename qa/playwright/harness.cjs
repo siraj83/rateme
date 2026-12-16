@@ -814,6 +814,73 @@ async function fixtureAudit({ app, api, admin, tenant, other, product, branch, d
                 } finally { await context.close(); }
             });
 
+            await check('Arabic plan names match from landing to registration', async () => {
+                const { context, page } = await open();
+                try {
+                    for (const [plan, label] of [['basic', 'الأساسية'], ['professional', 'الاحترافية'], ['restaurants', 'سلاسل المطاعم']]) {
+                        await page.goto(origin);
+                        await page.getByRole('heading', { name: label, exact: true }).waitFor({ state: 'visible' });
+                        await page.locator('a[href="/register?plan=' + plan + '"]').click();
+                        await page.waitForURL('**/register?plan=' + plan);
+                        assert.equal(await page.locator('#selectedPlanName').textContent(), label);
+                    }
+                } finally { await context.close(); }
+            });
+
+            await check('review ordering uses original scores and Tripoli dates straddle midnight', async () => {
+                const { context, page } = await open();
+                const { randomUUID } = require('node:crypto');
+                const { rows: [fixture] } = await db.query(
+                    "INSERT INTO products(restaurant_id,name) VALUES($1,'Synthetic midnight product') RETURNING id",
+                    [tenant.restaurant]);
+                const times = ['2026-12-16T21:59:00Z', '2026-12-16T22:01:00Z'];
+                await db.query(`
+                    INSERT INTO reviews(product_id,branch_id,device_token,idempotency_key,rating,
+                        taste_rating,presentation_rating,price_rating,customer_name,created_at)
+                    VALUES ($1,$2,$3,$4,4,4,4,5,NULL,$5),
+                           ($1,$2,$6,$7,4,4,4,3,'Synthetic named reviewer',$8)`,
+                    [fixture.id, branch.id, randomUUID(), randomUUID(), times[0], randomUUID(), randomUUID(), times[1]]);
+                try {
+                    const path = '/api/products/' + fixture.id + '/reviews';
+                    const read = sort => api(path + '?sort=' + sort, { token: tenant.token });
+                    const high = (await read('highest')).json.reviews;
+                    const low = (await read('lowest')).json.reviews;
+                    assert.deepEqual(high.map(review => Number(review.rating)), [4.33, 3.67]);
+                    assert.deepEqual(low.map(review => Number(review.rating)), [3.67, 4.33]);
+                    await signIn(page, 'restaurant');
+                    await page.locator('[data-section=productsSection]').click();
+                    await page.getByRole('row').filter({ hasText: 'Synthetic midnight product' })
+                        .getByRole('button', { name: 'التقييمات' }).click();
+                    const modal = page.locator('#reviewsModal');
+                    await modal.getByText('عميل بدون اسم', { exact: true }).waitFor();
+                    await modal.getByText('Synthetic named reviewer', { exact: true }).waitFor();
+                    const dates = await page.evaluate(values => values.map(value => new Date(value)
+                        .toLocaleString('ar-LY', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Africa/Tripoli' })), times);
+                    assert.notEqual(dates[0].split('،')[0], dates[1].split('،')[0]);
+                    for (const date of dates) await modal.getByText(date, { exact: true }).waitFor();
+                } finally { await context.close(); }
+            });
+
+            await check('central administration restaurants table and cards stay reachable across viewport sizes', async () => {
+                const { context, page } = await open();
+                try {
+                    await signIn(page, 'admin');
+                    await page.locator('[data-section=restaurantsSection]').click();
+                    for (const viewport of Object.values(cfg.viewports)) {
+                        await page.setViewportSize(viewport);
+                        const card = page.locator('#restaurantsSection .card').first();
+                        const wrapper = page.locator(viewport.width > 768 ? '.admin-table-responsive' : '#adminRestaurantsMobileList');
+                        await wrapper.waitFor({ state: 'visible' });
+                        const bounds = await card.boundingBox();
+                        assert.ok(bounds.x >= -1 && bounds.x + bounds.width <= viewport.width + 1);
+                        const action = wrapper.getByRole('button', { name: viewport.width > 768 ? 'إدارة' : 'إدارة الاشتراك', exact: true }).first();
+                        await action.scrollIntoViewIfNeeded();
+                        await action.click({ trial: true });
+                        const actionBounds = await action.boundingBox();
+                        assert.ok(actionBounds.x >= -1 && actionBounds.x + actionBounds.width <= viewport.width + 1);
+                    }
+                } finally { await context.close(); }
+            });
             await check('desktop product controls remain in bounds at all widths and effective zoom levels', async () => {
                 const { context, page } = await open();
                 const fixtureName = 'طبق القبول العربي';
