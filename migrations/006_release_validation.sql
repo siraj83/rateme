@@ -10,10 +10,10 @@ ALTER TABLE public.reviews ALTER COLUMN customer_name DROP NOT NULL;
 
 CREATE OR REPLACE FUNCTION rateme_access.canonical_phone(value text)
 RETURNS text LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog AS $$
-    SELECT '0' || substring(
+    SELECT CASE WHEN char_length(value) <= 40 THEN '0' || substring(
         translate(value, '٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹ ()-', '01234567890123456789')
         FROM '^(?:0|[+]218|00218)(9[1-6][0-9]{7})$'
-    )
+    ) END
 $$;
 
 LOCK TABLE public.users IN SHARE ROW EXCLUSIVE MODE;

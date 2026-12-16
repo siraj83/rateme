@@ -435,7 +435,7 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
 
     await t.test('legacy phone collisions keep exact identities and reject ambiguous representations', async () => {
         const normalizePhone = require('../services/inputValidation').normalizePhone;
-        for (const phone of ['0910000823', '+218910000823', '٠٠٢١٨٩١٠٠٠٠٨٢٣', '۰۹۶۰۰۰۰۱۲۳', 'Invalid']) {
+        for (const phone of ['0910000823', '+218910000823', '٠٠٢١٨٩١٠٠٠٠٨٢٣', '۰۹۶۰۰۰۰۱۲۳', 'Invalid', ' '.repeat(31) + '0910000823']) {
             const { rows: [row] } = await db.query('SELECT rateme_access.canonical_phone($1) AS phone', [phone]);
             assert.equal(row.phone, normalizePhone(phone));
         }
