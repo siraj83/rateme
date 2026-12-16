@@ -546,11 +546,15 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
         const disable = 'SELECT rateme_access.disable_restaurant_authentication($1,$2,$3) AS revoked';
         await assert.rejects(appDb.query(disable, args), { code: '42501' });
         await assert.rejects(db.query(disable, [target.user, unaffected.restaurant, 'wrong-identity']), { code: '22023' });
+        const { rows: [sessionsBefore] } = await db.query(
+            "SELECT count(*)::int AS count FROM rateme_access.sessions WHERE kind='restaurant' AND identity->>'user_id'=$1",
+            [target.user]);
+        assert.ok(sessionsBefore.count > 0);
         const operator = await db.connect();
         try {
             await operator.query('BEGIN');
             const { rows: [result] } = await operator.query(disable, args);
-            assert.equal(result.revoked, 1);
+            assert.equal(result.revoked, sessionsBefore.count);
             const digest = randomBytes(32).toString('hex');
             const waiting = appDb.withContext({ scope: 'session', target: digest }, () => appDb.query(
                 "INSERT INTO rateme_access.sessions VALUES ($1,'restaurant',$2,now()+interval '1 hour')",
@@ -577,7 +581,7 @@ test('launch rules on PostgreSQL and the real HTTP app', { skip: !connectionStri
         assert.equal((await db.query(disable, args)).rows[0].revoked, 0);
         assert.deepEqual((await db.query(
             'SELECT revoked_sessions,authorization_reference FROM rateme_access.account_authentication_audit WHERE user_id=$1',
-            [target.user])).rows, [{ revoked_sessions: 1, authorization_reference: 'isolated-approval' }]);
+            [target.user])).rows, [{ revoked_sessions: sessionsBefore.count, authorization_reference: 'isolated-approval' }]);
     });
 
     await t.test('readiness fails when a release migration marker is absent', async () => {
