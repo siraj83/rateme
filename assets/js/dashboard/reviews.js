@@ -144,8 +144,8 @@
 
             const customerName =
                 escapeHtml(
-                    review.customer_name ||
-                    'مستخدم'
+                    review.customer_name?.trim() ||
+                    'عميل بدون اسم'
                 );
 
             const branchName =
@@ -162,7 +162,9 @@
                 review.created_at
                     ? new Date(
                         review.created_at
-                    ).toLocaleString()
+                    ).toLocaleString('ar-LY', {
+                        dateStyle: 'medium', timeStyle: 'short', timeZone: 'Africa/Tripoli'
+                    })
                     : '';
 
             renderMarkup(card, safeMarkup`

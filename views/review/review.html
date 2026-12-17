@@ -9,12 +9,14 @@
 
   <link href="https://fonts.googleapis.com/css2?family=Tajawal:wght@400;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/assets/css/style.css">
+  <link rel="stylesheet" href="/assets/css/common/ui.css">
 </head>
 
 <body style="display: block !important; width: 100%; min-height: 100vh;">
 
   <!-- Main Content -->
   <main class="public-main">
+    <p id="reviewLinkError" role="alert" hidden></p>
 
     <!-- Restaurant Info -->
     <div class="card" id="restaurantInfo" style="text-align:center; display:none;">
@@ -43,8 +45,8 @@
       <form id="reviewForm">
         <input type="hidden" id="reviewProdId">
         <div class="form-group">
-          <label>اسمك</label>
-          <input type="text" id="reviewerName" placeholder="الاسم" required>
+          <label for="reviewerName">اسمك (اختياري)</label>
+          <input type="text" id="reviewerName" placeholder="الاسم" maxlength="100">
         </div>
         <div id="selectedBranchTitle" class="selected-branch-title hidden"></div>
 
@@ -74,7 +76,7 @@
         </div>
         <div class="form-group">
           <label>تعليق</label>
-          <textarea id="reviewComment" rows="3" placeholder="رأيك وجد المنتج؟"></textarea>
+          <textarea id="reviewComment" rows="3" placeholder="ما رأيك في جودة المنتج؟"></textarea>
         </div>
         <button type="submit" class="btn" style="width:100%;">إرسال التقييم</button>
       </form>
@@ -92,7 +94,7 @@
   <footer class="public-footer">
 
     <img
-      src="https://bkrxqjhzaedpvmrofugz.supabase.co/storage/v1/object/public/rateme-images/1d34886d-5ba1-4143-8945-41fa5f443e4b/products/1781954606839-189719298.png"
+      src="/assets/favicon/favicon.ico"
       alt="Rate Me" class="footer-logo">
 
     <div class="footer-title">
@@ -106,7 +108,9 @@
   </footer>
 
   <script src="/assets/js/common/markup.js"></script>
-    <script src="/assets/js/review.js"></script>
+  <script src="/assets/locales/ar.js"></script>
+  <script src="/assets/js/common/ui.js"></script>
+  <script src="/assets/js/review.js"></script>
 </body>
 
 </html>

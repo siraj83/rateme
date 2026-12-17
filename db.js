@@ -75,4 +75,21 @@ async function connect() {
   };
 }
 
-module.exports = { query, connect, checkWriteGate, withContext, end: () => pool.end() };
+async function withRestaurantCapacity(restaurantId, callback) {
+  const client = await connect();
+  let discard = false;
+  try {
+    await client.query('BEGIN');
+    await client.query("SELECT pg_advisory_xact_lock(hashtextextended('rateme.capacity:' || $1::text, 0))", [restaurantId]);
+    const result = await callback(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    try { await client.query('ROLLBACK'); } catch { discard = true; }
+    throw error;
+  } finally {
+    client.release(discard);
+  }
+}
+
+module.exports = { withRestaurantCapacity, query, connect, checkWriteGate, withContext, end: () => pool.end() };

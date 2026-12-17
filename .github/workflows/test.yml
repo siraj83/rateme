@@ -30,6 +30,13 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
+      - uses: actions/checkout@v4
+        with:
+          ref: fa1d42102bada15578234996db4a9adf3d2dcf0b
+          path: .v1-baseline
+          persist-credentials: false
       - run: npm ci
       - run: echo "CHROME_BIN=$(command -v google-chrome)" >> "$GITHUB_ENV"
       - run: npm test
+        env:
+          V1_BASELINE_SOURCE: .v1-baseline

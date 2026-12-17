@@ -7,6 +7,8 @@ const cors = require('cors');
 const sessions = require('./services/sessionService');
 const db = require('./db');
 const bcrypt = require('bcryptjs');
+const isGoogleMapsUrl = require('./assets/js/common/maps');
+const { normalizePhone, validNewPassword, parseProductPrice } = require('./services/inputValidation');
 const WebSocket = require('ws');
 const multer = require('multer');
 const { createClient } = require('@supabase/supabase-js');
@@ -72,6 +74,7 @@ app.get('/health', async (req, res) => {
     try {
         const result = await db.withContext({ scope: 'readiness' },
             () => db.query(`SELECT rateme_access.ready()
+                AND rateme_access.release_validation_ready()
                 AND row_security_active('rateme_access.sessions')
                 AND has_table_privilege('rateme_access.sessions','SELECT')
                 AND has_table_privilege('rateme_access.sessions','INSERT')
@@ -468,36 +471,20 @@ app.put('/api/admin/subscriptions/:id', writeFreeze.requireOpen, authenticateAdm
     }
 });
 
+const missingRestaurantPasswordHash = bcrypt.hashSync(require('node:crypto').randomUUID(), 10);
+
 app.post('/api/login', restaurantLoginLimiter, sessions.protect('guest'), async (req, res) => {
     try {
         const { phone, password } = req.body;
 
-        const result = await db.withContext({ scope: 'restaurant_login', phone },
+        const literalPhone = typeof phone === 'string' ? phone : '';
+        const result = await db.withContext({ scope: 'restaurant_login', phone: literalPhone },
             () => db.query('SELECT * FROM rateme_access.restaurant_credentials()'));
-
-        if (result.rows.length === 0) {
-            return res.status(401).json({
-                success: false,
-                message: 'User not found'
-            });
-        }
-
-        const user = result.rows[0];
-
-        // Bcrypt-only password verification
-        const passwordValid =
-            typeof password === 'string' &&
-            typeof user.password_hash === 'string' &&
-            await bcrypt.compare(
-                password,
-                user.password_hash
-            );
-
-        if (!passwordValid) {
-            return res.status(401).json({
-                success: false,
-                message: 'Invalid password'
-            });
+        const user = result.rows.length === 1 ? result.rows[0] : undefined;
+        const submitted = typeof password === 'string' ? password : '';
+        const passwordValid = await bcrypt.compare(submitted, user?.password_hash || missingRestaurantPasswordHash);
+        if (!user || typeof password !== 'string' || !passwordValid) {
+            return res.status(401).json({ success: false, message: 'بيانات الدخول غير صحيحة' });
         }
 
         const subscription = await db.withContext({ scope: 'tenant', tenant: user.restaurant_id },
@@ -518,7 +505,10 @@ app.post('/api/login', restaurantLoginLimiter, sessions.protect('guest'), async 
         res.json({ success: true, user: identity });
 
     } catch (error) {
-        console.error(error);
+        if (error.code === 'RM401') {
+            return res.status(401).json({ success: false, message: 'بيانات الدخول غير صحيحة' });
+        }
+        console.error(error.code);
 
         res.status(500).json({
             success: false,
@@ -588,6 +578,9 @@ async function requireActiveSubscription(req, res, next) {
     }
 }
 
+// Keep legacy ratings for rows whose original dimensions are unavailable.
+const overallReviewRating = 'COALESCE((r.taste_rating::numeric + r.presentation_rating + r.price_rating) / 3, r.rating::numeric)';
+
 app.post('/api/products', authenticate, async (req, res) => {
     try {
         const {
@@ -604,43 +597,48 @@ app.post('/api/products', authenticate, async (req, res) => {
             });
         }
 
-        const productCheck = await subscriptionService.canAddProduct(
-            req.user.restaurant_id
-        );
-
-        if (!productCheck.ok) {
-            return res.status(403).json({
-                success: false,
-                message: productCheck.message
-            });
+        const validPrice = parseProductPrice(price === undefined ? 0 : price);
+        if (validPrice === null) {
+            return res.status(400).json({ success: false, message: 'أدخل سعراً صالحاً غير سالب.' });
         }
 
-        const result = await db.query(
-            `
-            INSERT INTO products
-            (
-                restaurant_id,
-                name,
-                price,
-                image_url,
-                is_visible
-            )
-            VALUES
-            ($1,$2,$3,$4,$5)
-            RETURNING *
-            `,
-            [
-                req.user.restaurant_id,
-                name,
-                price || 0,
-                image_url || null,
-                is_visible !== false
-            ]
-        );
+        const outcome = await db.withRestaurantCapacity(req.user.restaurant_id, async client => {
+            const productCheck = await subscriptionService.canAddProduct(
+                req.user.restaurant_id, client
+            );
+
+            if (!productCheck.ok) return productCheck;
+
+            const result = await client.query(
+                `
+                INSERT INTO products
+                (
+                    restaurant_id,
+                    name,
+                    price,
+                    image_url,
+                    is_visible
+                )
+                VALUES
+                ($1,$2,$3,$4,$5)
+                RETURNING *
+                `,
+                [
+                    req.user.restaurant_id,
+                    name,
+                    validPrice,
+                    image_url || null,
+                    is_visible !== false
+                ]
+            );
+
+            return { ok: true, product: result.rows[0] };
+        });
+        if (!outcome.ok) return res.status(403).json({ success: false, message: outcome.message });
 
         res.json({
             success: true,
-            product: result.rows[0]
+            product: outcome.product
         });
 
     } catch (error) {
@@ -666,7 +664,7 @@ app.get('/api/products', authenticate, async (req, res) => {
                 p.image_url,
                 p.created_at,
                 p.is_visible,
-                ROUND(AVG(r.rating), 2) AS avg_rating,
+                ROUND(AVG(${overallReviewRating}), 2) AS avg_rating,
                 ROUND(AVG(r.taste_rating), 2) AS avg_taste,
                 ROUND(AVG(r.presentation_rating), 2) AS avg_presentation,
                 ROUND(AVG(r.price_rating), 2) AS avg_price,
@@ -676,7 +674,7 @@ app.get('/api/products', authenticate, async (req, res) => {
                 ON r.product_id = p.id
             WHERE p.restaurant_id = $1
             GROUP BY p.id
-            ORDER BY avg_rating DESC NULLS LAST, total_reviews DESC
+            ORDER BY AVG(${overallReviewRating}) DESC NULLS LAST, total_reviews DESC, p.id
             `,
             [req.user.restaurant_id]
         );
@@ -702,6 +700,11 @@ app.put('/api/products/:id', authenticate, requireActiveSubscription, async (req
             image_url
         } = req.body;
 
+        const validPrice = price === undefined ? null : parseProductPrice(price);
+        if (price !== undefined && validPrice === null) {
+            return res.status(400).json({ success: false, message: 'أدخل سعراً صالحاً غير سالب.' });
+        }
+
         const is_visible =
             req.body.is_visible === true ||
             req.body.is_visible === 'true';
@@ -724,7 +727,7 @@ app.put('/api/products/:id', authenticate, requireActiveSubscription, async (req
             UPDATE products
             SET
                 name = $1,
-                price = $2,
+                price = COALESCE($2, price),
                 image_url = $3,
                 is_visible = $4
             WHERE id = $5
@@ -733,7 +736,7 @@ app.put('/api/products/:id', authenticate, requireActiveSubscription, async (req
             `,
             [
                 name,
-                price,
+                validPrice,
                 image_url,
                 is_visible,
                 req.params.id,
@@ -863,6 +866,10 @@ app.put('/api/restaurant/me', authenticate, async (req, res) => {
             phone,
             google_maps_url
         } = req.body;
+        if (!isGoogleMapsUrl(google_maps_url)) {
+            return res.status(400).json({ success: false, message: 'أدخل رابط HTTPS صالحاً من خرائط Google.' });
+        }
+
 
         const oldRestaurant = await db.query(
             `
@@ -968,12 +975,12 @@ app.get('/api/products/:id/rating-summary',
         const result = await db.query(
             `
             SELECT
-                ROUND(AVG(rating), 2) AS avg_rating,
+                ROUND(AVG(${overallReviewRating}), 2) AS avg_rating,
                 ROUND(AVG(taste_rating), 2) AS avg_taste,
                 ROUND(AVG(presentation_rating), 2) AS avg_presentation,
                 ROUND(AVG(price_rating), 2) AS avg_price,
                 COUNT(*) AS total_reviews
-            FROM reviews
+            FROM reviews r
             WHERE product_id = $1
             `,
             [req.params.id]
@@ -1015,7 +1022,7 @@ app.get('/api/public/restaurant/:slug',
         if (restaurantResult.rows.length === 0) {
             return res.status(404).json({
                 success: false,
-                message: 'Restaurant not found'
+                message: 'المطعم المطلوب غير موجود'
             });
         }
 
@@ -1062,7 +1069,7 @@ app.get('/api/public/restaurant/:slug',
             `
             SELECT
                 p.*,
-                ROUND(AVG(r.rating), 2) AS avg_rating,
+                ROUND(AVG(${overallReviewRating}), 2) AS avg_rating,
                 COUNT(r.id) AS total_reviews
             FROM products p
             LEFT JOIN reviews r
@@ -1164,12 +1171,12 @@ app.get(
 
             if (sort === 'highest') {
                 orderBy = `
-                    r.rating DESC,
+                    ${overallReviewRating} DESC,
                     r.created_at DESC
                 `;
             } else if (sort === 'lowest') {
                 orderBy = `
-                    r.rating ASC,
+                    ${overallReviewRating} ASC,
                     r.created_at DESC
                 `;
             }
@@ -1182,7 +1189,7 @@ app.get(
                     r.taste_rating,
                     r.presentation_rating,
                     r.price_rating,
-                    r.rating,
+                    ROUND(${overallReviewRating}, 2) AS rating,
                     r.comment,
                     r.visit_date,
                     r.created_at,
@@ -1229,7 +1236,7 @@ app.get('/api/dashboard/stats', authenticate, async (req, res) => {
             SELECT
                 COUNT(DISTINCT p.id) AS total_products,
                 COUNT(r.id) AS total_reviews,
-                ROUND(AVG(r.rating), 2) AS avg_rating,
+                ROUND(AVG(${overallReviewRating}), 2) AS avg_rating,
                 ROUND(AVG(r.taste_rating), 2) AS avg_taste,
                 ROUND(AVG(r.presentation_rating), 2) AS avg_presentation,
                 ROUND(AVG(r.price_rating), 2) AS avg_price
@@ -1245,13 +1252,13 @@ app.get('/api/dashboard/stats', authenticate, async (req, res) => {
             `
             SELECT
                 p.name,
-                ROUND(AVG(r.rating),2) AS avg_rating
+                ROUND(AVG(${overallReviewRating}),2) AS avg_rating
             FROM products p
             JOIN reviews r
                 ON r.product_id = p.id
             WHERE p.restaurant_id = $1
             GROUP BY p.id,p.name
-            ORDER BY AVG(r.rating) DESC
+            ORDER BY AVG(${overallReviewRating}) DESC NULLS LAST, p.id
             LIMIT 1
             `,
             [restaurantId]
@@ -1279,7 +1286,7 @@ app.get('/api/dashboard/branch-stats', authenticate, async (req, res) => {
                 b.id,
                 b.name,
                 COUNT(r.id) AS total_reviews,
-                ROUND(AVG(r.rating), 2) AS avg_rating,
+                ROUND(AVG(${overallReviewRating}), 2) AS avg_rating,
                 ROUND(AVG(r.taste_rating), 2) AS avg_taste,
                 ROUND(AVG(r.presentation_rating), 2) AS avg_presentation,
                 ROUND(AVG(r.price_rating), 2) AS avg_price
@@ -1289,7 +1296,7 @@ app.get('/api/dashboard/branch-stats', authenticate, async (req, res) => {
             WHERE b.restaurant_id = $1
             AND b.is_active = TRUE
             GROUP BY b.id, b.name
-            ORDER BY avg_rating DESC NULLS LAST, total_reviews DESC
+            ORDER BY AVG(${overallReviewRating}) DESC NULLS LAST, total_reviews DESC, b.id
             `,
             [req.user.restaurant_id]
         );
@@ -1471,9 +1478,15 @@ app.post('/api/upload-image', authenticate, requireActiveSubscription, handleIma
 
 // Register
 app.post('/api/register', registerLimiter, writeFreeze.requireOpen, sessions.protect('guest'), (req, _res, next) => {
+    const phone = normalizePhone(req.body?.phone);
+    if (!phone || !validNewPassword(req.body?.password)) {
+        return _res.status(400).json({ success: false,
+            message: 'أدخل رقم هاتف ليبي صالحاً وكلمة مرور من 8 محارف على الأقل، تضم حروفاً وأرقاماً أو رموزاً.' });
+    }
+    req.body.phone = phone;
     req.registrationId = randomUUID();
     db.withContext({ scope: 'register', tenant: req.registrationId,
-        phone: typeof req.body?.phone === 'string' ? req.body.phone : '' }, next);
+        phone }, next);
 }, async (req, res) => {
     let client;
     let discard = false;
@@ -1537,7 +1550,7 @@ app.post('/api/register', registerLimiter, writeFreeze.requireOpen, sessions.pro
             });
         }
 
-        const slug = 'restaurant-' + Date.now();
+        const slug = 'restaurant-' + req.registrationId;
 
         const restaurantResult = await client.query(
             `
@@ -1638,8 +1651,10 @@ app.post('/api/register', registerLimiter, writeFreeze.requireOpen, sessions.pro
         try { await client?.query('ROLLBACK'); } catch { discard = true; }
         if (writeFreeze.isUnavailable(error)) return writeFreeze.unavailable(res);
 
-        console.error(error);
-
+        if (error.code === '23505' && error.constraint === 'reserved_registration_phones_pkey') {
+            return res.status(409).json({ success: false, message: 'رقم الهاتف مستخدم مسبقاً' });
+        }
+        console.error('Registration failed:', error.code);
         res.status(500).json({
             success: false,
             message: 'تعذّر تنفيذ الطلب.'
@@ -1690,57 +1705,66 @@ app.get('/api/branches', authenticate, async (req, res) => {
 app.post('/api/branches', authenticate, async (req, res) => {
     try {
         const {
-            name,
+            name: submittedName,
             address,
             google_maps_url
         } = req.body;
-
-        const branchCheck = await subscriptionService.canAddBranch(
-            req.user.restaurant_id
-        );
-
-        if (!branchCheck.ok) {
-            return res.status(403).json({
-                success: false,
-                message: branchCheck.message
-            });
+        const name = typeof submittedName === 'string' ? submittedName.normalize('NFC').replace(/\s+/gu, ' ').trim() : '';
+        if (!name) return res.status(400).json({ success: false, message: 'اسم الفرع مطلوب' });
+        if (!isGoogleMapsUrl(google_maps_url)) {
+            return res.status(400).json({ success: false, message: 'أدخل رابط HTTPS صالحاً من خرائط Google.' });
         }
 
-        const branchSlug = await createUniqueBranchSlug(
-            db,
-            req.user.restaurant_id,
-            name
-        );
 
-        const result = await db.query(
-            `
-            INSERT INTO branches
-            (
-                restaurant_id,
-                name,
-                slug,
-                address,
-                google_maps_url
-            )
-            VALUES
-            ($1,$2,$3,$4,$5)
-            RETURNING *
-            `,
-            [
+        const outcome = await db.withRestaurantCapacity(req.user.restaurant_id, async client => {
+            const branchCheck = await subscriptionService.canAddBranch(
+                req.user.restaurant_id, client
+            );
+
+            if (!branchCheck.ok) return branchCheck;
+
+            const branchSlug = await createUniqueBranchSlug(
+                client,
                 req.user.restaurant_id,
-                name.trim(),
-                branchSlug,
-                address || null,
-                google_maps_url || null
-            ]
-        );
+                name
+            );
+
+            const result = await client.query(
+                `
+                INSERT INTO branches
+                (
+                    restaurant_id,
+                    name,
+                    slug,
+                    address,
+                    google_maps_url
+                )
+                VALUES
+                ($1,$2,$3,$4,$5)
+                RETURNING *
+                `,
+                [
+                    req.user.restaurant_id,
+                    name,
+                    branchSlug,
+                    address || null,
+                    google_maps_url || null
+                ]
+            );
+
+            return { ok: true, branch: result.rows[0] };
+        });
+        if (!outcome.ok) return res.status(403).json({ success: false, message: outcome.message });
 
         res.json({
             success: true,
-            branch: result.rows[0]
+            branch: outcome.branch
         });
 
     } catch (error) {
+        if (error.code === '23505' && ['branches_unique_normalized_name', 'branches_restaurant_id_slug_key'].includes(error.constraint)) {
+            return res.status(409).json({ success: false, message: 'يوجد فرع بهذا الاسم داخل المطعم.' });
+        }
         res.status(500).json({
             success: false,
             message: 'تعذّر تنفيذ الطلب.'
@@ -1751,10 +1775,16 @@ app.post('/api/branches', authenticate, async (req, res) => {
 app.put('/api/branches/:id', authenticate, requireActiveSubscription, async (req, res) => {
     try {
         const {
-            name,
+            name: submittedName,
             address,
             google_maps_url
         } = req.body;
+        const name = typeof submittedName === 'string' ? submittedName.normalize('NFC').replace(/\s+/gu, ' ').trim() : '';
+        if (!name) return res.status(400).json({ success: false, message: 'اسم الفرع مطلوب' });
+        if (!isGoogleMapsUrl(google_maps_url)) {
+            return res.status(400).json({ success: false, message: 'أدخل رابط HTTPS صالحاً من خرائط Google.' });
+        }
+
 
         if (!name?.trim()) {
             return res.status(400).json({
@@ -1776,7 +1806,7 @@ app.put('/api/branches/:id', authenticate, requireActiveSubscription, async (req
       RETURNING *
       `,
             [
-                name.trim(),
+                name,
                 address || null,
                 google_maps_url || null,
                 req.params.id,
@@ -1797,6 +1827,9 @@ app.put('/api/branches/:id', authenticate, requireActiveSubscription, async (req
         });
 
     } catch (error) {
+        if (error.code === '23505' && ['branches_unique_normalized_name', 'branches_restaurant_id_slug_key'].includes(error.constraint)) {
+            return res.status(409).json({ success: false, message: 'يوجد فرع بهذا الاسم داخل المطعم.' });
+        }
         console.error('Update branch error:', error);
 
         res.status(500).json({
@@ -1925,63 +1958,62 @@ app.put(
     authenticate,
     async (req, res) => {
         try {
-            const branchResult = await db.query(
-                `
-                SELECT
-                    id,
-                    name,
-                    is_active
-                FROM branches
-                WHERE id = $1
-                  AND restaurant_id = $2
-                  AND is_active = FALSE
-                LIMIT 1
-                `,
-                [
-                    req.params.id,
-                    req.user.restaurant_id
-                ]
-            );
-
-            if (!branchResult.rows.length) {
-                return res.status(404).json({
-                    success: false,
-                    message: 'الفرع المؤرشف غير موجود'
-                });
-            }
-
-            const branchCheck =
-                await subscriptionService.canAddBranch(
-                    req.user.restaurant_id
+            const outcome = await db.withRestaurantCapacity(req.user.restaurant_id, async client => {
+                const branchResult = await client.query(
+                    `
+                    SELECT
+                        id,
+                        name,
+                        is_active
+                    FROM branches
+                    WHERE id = $1
+                      AND restaurant_id = $2
+                      AND is_active = FALSE
+                    LIMIT 1
+                    `,
+                    [
+                        req.params.id,
+                        req.user.restaurant_id
+                    ]
                 );
 
-            if (!branchCheck.ok) {
-                return res.status(403).json({
-                    success: false,
-                    message: branchCheck.message
-                });
-            }
+                if (!branchResult.rows.length) {
+                    return { status: 404, message: 'الفرع المؤرشف غير موجود' };
+                }
 
-            const result = await db.query(
-                `
-                UPDATE branches
-                SET
-                    is_active = TRUE,
-                    updated_at = NOW()
-                WHERE id = $1
-                  AND restaurant_id = $2
-                  AND is_active = FALSE
-                RETURNING *
-                `,
-                [
-                    req.params.id,
-                    req.user.restaurant_id
-                ]
-            );
+                const branchCheck =
+                    await subscriptionService.canAddBranch(
+                        req.user.restaurant_id, client
+                    );
+
+                if (!branchCheck.ok) {
+                    return { status: 403, message: branchCheck.message };
+                }
+
+                const result = await client.query(
+                    `
+                    UPDATE branches
+                    SET
+                        is_active = TRUE,
+                        updated_at = NOW()
+                    WHERE id = $1
+                      AND restaurant_id = $2
+                      AND is_active = FALSE
+                    RETURNING *
+                    `,
+                    [
+                        req.params.id,
+                        req.user.restaurant_id
+                    ]
+                );
+
+                return { branch: result.rows[0] };
+            });
+            if (outcome.status) return res.status(outcome.status).json({ success: false, message: outcome.message });
 
             res.json({
                 success: true,
-                branch: result.rows[0],
+                branch: outcome.branch,
                 message: 'تمت إعادة تنشيط الفرع'
             });
 

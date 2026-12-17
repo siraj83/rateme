@@ -97,6 +97,13 @@
                     `
                     : '';
 
+            const expiry = sub.ends_at ? new Date(sub.ends_at) : null;
+            const trialExpiry = sub.status === 'trial' && expiry && Number.isFinite(expiry.getTime())
+                ? safeMarkup`<p>تاريخ الانتهاء: <time datetime="${expiry.toISOString()}">${new Intl.DateTimeFormat('ar-LY', {
+                    dateStyle: 'long', timeZone: 'Africa/Tripoli'
+                }).format(expiry)}</time> · الأيام المتبقية: ${Math.max(0, Math.ceil((expiry - Date.now()) / 86400000))}</p>`
+                : '';
+
             renderMarkup(container, safeMarkup`
                 <div class="subscription-box">
 
@@ -111,6 +118,7 @@
                     </div>
 
                     ${branchesRow}
+                    ${trialExpiry}
                     ${sub.status === 'expired' ? safeMarkup`
                         <p class="subscription-expired-message">
                             انتهت صلاحية اشتراك مطعمك. يرجى التواصل مع إدارة Rate Me للتجديد.

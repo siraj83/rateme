@@ -558,7 +558,7 @@
 
             const payload = {
                 name:
-                    nameInput?.value.trim() ||
+                    nameInput?.value.normalize('NFC').replace(/\s+/gu, ' ').trim() ||
                     '',
 
                 address:
@@ -573,6 +573,19 @@
                         .trim() ||
                     null
             };
+
+            if (!isGoogleMapsUrl(payload.google_maps_url)) {
+                showToast('أدخل رابط HTTPS صالحاً من خرائط Google.', 'warning');
+                return;
+            }
+
+
+            const nameKey = value => value.normalize('NFC').replace(/\s+/gu, ' ').trim().toLowerCase();
+            if ([...loadedBranches, ...archivedBranches].some(branch =>
+                branch.id !== branchIdBeingEdited && nameKey(branch.name) === nameKey(payload.name))) {
+                showToast('يوجد فرع بهذا الاسم داخل المطعم.', 'warning');
+                return;
+            }
 
             if (!payload.name) {
 

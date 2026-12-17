@@ -1,7 +1,7 @@
 const db = require('../db');
 
-async function findSubscription(restaurantId, eligibleOnly) {
-    const result = await db.query(
+async function findSubscription(restaurantId, eligibleOnly, connection = db) {
+    const result = await connection.query(
         `SELECT s.*, COALESCE(p.display_name, p.name) AS plan_name,
                 p.price, p.max_products, p.max_reviews, p.max_branches,
                 CASE WHEN s.status = 'trial' THEN LEAST(s.ends_at, s.trial_ends_at)
@@ -37,8 +37,8 @@ function getLatestSubscription(restaurantId) {
     return findSubscription(restaurantId, false);
 }
 
-async function canAddProduct(restaurantId) {
-    const subscription = await getCurrentSubscription(restaurantId);
+async function canAddProduct(restaurantId, connection = db) {
+    const subscription = await findSubscription(restaurantId, true, connection);
 
     if (!subscription) {
         return {
@@ -54,7 +54,7 @@ async function canAddProduct(restaurantId) {
         };
     }
 
-    const countResult = await db.query(
+    const countResult = await connection.query(
         `
     SELECT COUNT(*)
     FROM products
@@ -78,8 +78,8 @@ async function canAddProduct(restaurantId) {
     };
 }
 
-async function getBranchCounts(restaurantId) {
-    const result = await db.query(
+async function getBranchCounts(restaurantId, connection = db) {
+    const result = await connection.query(
         `
         SELECT
             COUNT(*) FILTER (
@@ -101,9 +101,9 @@ async function getBranchCounts(restaurantId) {
     };
 }
 
-async function canAddBranch(restaurantId) {
+async function canAddBranch(restaurantId, connection = db) {
     const subscription =
-        await getCurrentSubscription(restaurantId);
+        await findSubscription(restaurantId, true, connection);
 
     if (!subscription) {
         return {
@@ -118,7 +118,7 @@ async function canAddBranch(restaurantId) {
             : Number(subscription.max_branches);
 
     const branchCounts =
-        await getBranchCounts(restaurantId);
+        await getBranchCounts(restaurantId, connection);
 
     if (
         maxBranches !== null &&

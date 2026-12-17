@@ -1,3 +1,4 @@
+const reviewLocale = window.AppLocale;
 let currentProducts = [];
 let selectedProductName = '';
 
@@ -13,12 +14,31 @@ const requestedBranchSlug =
 
 let selectedBranchFromLink = null;
 
+function showReviewLinkError(text) {
+  const notice = document.getElementById('reviewLinkError');
+  notice.textContent = text;
+  notice.hidden = false;
+}
+
+async function loadReviewBranding() {
+  const logo = document.querySelector('.footer-logo');
+  try {
+    const response = await fetch('/api/platform-branding');
+    if (!response.ok) return;
+    const { branding } = await response.json();
+    const url = safeWebUrl(branding?.logo_url);
+    if (!logo || !url) return;
+    logo.addEventListener('error', () => { logo.src = '/assets/favicon/favicon.ico'; }, { once: true });
+    logo.src = url;
+  } catch {
+    // The bundled brand icon stays visible if branding is unavailable.
+  }
+}
+
 window.addEventListener('DOMContentLoaded', async () => {
+  void loadReviewBranding();
   if (!restaurantSlug) {
-    showToast(
-      Locale.REVIEWS.WRONG_LINK,
-      'warning'
-    );
+    showReviewLinkError('رابط التقييم غير صالح. تحقق من رمز QR.');
     return;
   }
 
@@ -41,11 +61,11 @@ async function loadPublicRestaurant() {
     selectedBranchFromLink =
       data.selected_branch || null;
 
-    if (!data.success) {
-      showToast(
-        Locale.REVIEWS.NOT_FOUND,
-        'warning'
-      );
+    if (!res.ok || !data.success || (requestedBranchSlug && !selectedBranchFromLink)) {
+      showReviewLinkError(requestedBranchSlug && res.status === 404
+        ? 'المطعم أو الفرع المطلوب غير موجود.'
+        : res.status === 404 ? 'المطعم المطلوب غير موجود.' : 'تعذر تحميل صفحة التقييم.');
+      return;
     }
 
     const restaurant = data.restaurant;
@@ -69,10 +89,7 @@ async function loadPublicRestaurant() {
 
   } catch (error) {
     console.error(error);
-    showToast(
-      Locale.REVIEWS.LOAD_RES_ERROR,
-      'warning'
-    );
+    showReviewLinkError('تعذر تحميل صفحة التقييم. حاول مرة أخرى.');
   }
 }
 
@@ -266,7 +283,7 @@ reviewForm.addEventListener('submit', async (e) => {
 
   if (!selectedBranchId) {
     showToast(
-      Locale.REVIEWS.CHOISE_BRANCH,
+      reviewLocale.REVIEWS.CHOISE_BRANCH,
       'warning'
     );
     return;
@@ -327,7 +344,7 @@ reviewForm.addEventListener('submit', async (e) => {
 
     if (!data.success) {
       showToast(
-        data.message || Locale.REVIEWS.SEND_ERROR,
+        data.message || reviewLocale.REVIEWS.SEND_ERROR,
         'error'
       );
       return;
@@ -347,7 +364,7 @@ reviewForm.addEventListener('submit', async (e) => {
   } catch (error) {
     console.error(error);
     showToast(
-        Locale.REVIEWS.SEND_ERROR,
+        reviewLocale.REVIEWS.SEND_ERROR,
         'error'
       );
   } finally {

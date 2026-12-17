@@ -7,12 +7,12 @@ function isUuid(value) {
 async function submitReview(db, productId, body) {
     const { branch_id: branch, device_token: device, idempotency_key: key } = body;
     const ratings = [body.taste_rating, body.presentation_rating, body.price_rating];
-    const name = typeof body.customer_name === 'string' ? body.customer_name.trim() : '';
+    const name = typeof body.customer_name === 'string' ? body.customer_name.trim() || null : null;
     const comment = typeof body.comment === 'string' ? body.comment.trim() : '';
     const visitDate = body.visit_date ?? null;
     if (![productId, branch, device, key].every(isUuid) ||
         ratings.some(rating => !Number.isInteger(rating) || rating < 1 || rating > 5) ||
-        !name || name.length > 100 || comment.length > 2000 ||
+        (name?.length ?? 0) > 100 || comment.length > 2000 ||
         (visitDate !== null && (typeof visitDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(visitDate)))) {
         return 'invalid';
     }
@@ -39,7 +39,7 @@ async function submitReview(db, productId, body) {
         `SELECT 1 FROM reviews
          WHERE idempotency_key = $1 AND product_id = $2 AND branch_id = $3 AND device_token = $4
            AND taste_rating = $5 AND presentation_rating = $6 AND price_rating = $7
-           AND customer_name = $8 AND comment = $9 AND visit_date IS NOT DISTINCT FROM $10::date`,
+           AND customer_name IS NOT DISTINCT FROM $8::text AND comment = $9 AND visit_date IS NOT DISTINCT FROM $10::date`,
         [key, productId, branch, device, ...ratings, name, comment, visitDate]
     );
     if (replay.rowCount) return 'replayed';
